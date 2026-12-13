@@ -43,6 +43,9 @@ int user32_cmd_as_ctrl(void);
 float user32_ui_squeeze(uint32_t hwnd);
 /* The fraction of hwnd's height the interface keeps: 1 when off, or the window is not taller. */
 float user32_ui_squeeze_y(uint32_t hwnd);
+/* (12-11h) Full UI's box: x0 y0 x1 y1 (fractions of the client) the interface is drawn into (d3d8_fullui_menu_box sets it);
+ * the finger over the interface is mapped back through it. NULL: none (as before) */
+void user32_set_ui_box(const float *r);
 /* Set by the graphics layer: whether the interface covers this point of the window (0..1 across
  * and down), as drawn last frame. The mouse is unsqueezed only there. */
 extern int (*user32_ui_hit)(float fx, float fy);
@@ -60,6 +63,12 @@ extern void (*user32_pump_hook)(void);
  * Asked on the window's thread each time it pumps.
  */
 extern int (*user32_overlay_pointer)(void);
+/* Set by the host for a window of its own beside the game's (host/bandwin.c, macOS: the bands'):
+ * called on the window's thread each pump, and with every SDL event (an SDL_Event*) before anyone
+ * else; returns 1 to keep it from the overlay, DirectInput and the game. It may rewrite the event
+ * (a key typed in its window, sent on to the game's) and return 0. */
+extern void (*user32_side_pump)(void);
+extern int (*user32_side_event)(void *sdl_event);
 /* Set by host64: the app is going to the background (SDL_EVENT_WILL_ENTER_BACKGROUND: Android, iOS),
  * called from the pump on the game's thread before SDL pauses it, where Android may then end the app
  * without a logout: the game's own save of the character's files. */

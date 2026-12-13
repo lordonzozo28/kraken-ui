@@ -157,4 +157,6 @@ typedef struct UiGlyph {
 } UiGlyph;
 
 const UiGlyph *ui_menu_glyph(char c);
+const UiGlyph *ui_menu_glyphs(
+	int *n); /* (fullui-model) the whole table: host/fullui_text.h reads letters back by it */
 int ui_menu_text_width(const char *s); /* texels */

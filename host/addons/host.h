@@ -86,6 +86,8 @@ int xi_addon_load(const char *name, int kind);
 /* Unload now, or as soon as no Lua is running. */
 void xi_addon_unload(Addon *a);
 void xi_addon_reload(Addon *a);
+/* (r17g) the host call an addon's Lua makes now (a native fault's log names the last one) */
+void xi_addon_note_call(const char *what);
 /*
  * Loads a built-in xi addon whose source is embedded from
  * host/addons/lua/<name>.lua.
@@ -152,6 +154,73 @@ float xi_ui_scale(void);
 void xi_ui_size(uint32_t *w, uint32_t *h);
 /* Raises to addons of one kind only (-1: all). */
 void xi_raise_kind(XiEvent *e, int kind);
+/* To one addon only. */
+void xi_raise_to(Addon *a, XiEvent *e);
+
+/* --- the touch panel (gui.cpp; iOS portrait, host/touch.c) ------------------------------------ */
+
+/* The band for addons between the game and the touch pad, in the drawable's pixels (w 0: none),
+ * and the drawable's pixels per panel unit. */
+void xi_panel_set_rect(int x, int y, int w, int h, float scale);
+/* A finger in the band: kind 0 moved, 1 down, 2 up; the drawable's pixels. */
+void xi_panel_touch(int kind, float x, float y);
+/* Pages addons have added (the band is shown only while there is one). */
+int xi_panel_pages(void);
+int xi_panel_page(Addon *a, const char *name, int order, int on);
+int xi_panel_readout(Addon *a, int on);
+/* Full UI's slots (xi.panel.strip / xi.panel.toast): this addon draws a strip h points tall across the
+ * band's top on every page (kind 0), or one over the band's foot (kind 1, a toast); h 0 none. */
+int xi_panel_slot(Addon *a, int kind, int h);
+const char *xi_panel_current(void);
+int xi_panel_select(const char *name);
+void xi_panel_expand(int on);
+int xi_panel_expanded(void);
+int xi_panel_float(void);
+void xi_panel_set_safe_top(
+	float pt); /* (round 8) the safe area's top, points (0 none) */
+float xi_panel_safe_top(void);
+void xi_panel_set_avoid(
+	int i, float x, float y, float w,
+	float h); /* (round 10) landscape: the pad's parts (points) */
+int xi_panel_avoid(int i, float *r);
+void xi_panel_drawer_set(
+	int on, int open); /* (round 14) the drawer model: -1 keeps either */
+int xi_panel_drawer_get(int *on,
+			int *open); /* its generation (up at each change) */
+void xi_panel_set_drawer_up(
+	int up, float x, float y, float w,
+	float h); /* touch.c: the model up, the drawer's rect (points; w 0 shut) */
+int xi_panel_drawer_up(float *r);
+void xi_panel_drawer_beat(void); /* the addon drew a frame (xi.panel.drawer) */
+int xi_panel_drawer_beats(void);
+void xi_panel_set_readout_card(
+	int on); /* (round 8) the readout draws its own iOS card */
+void xi_panel_set_hits(const float *r, int n);
+int xi_panel_glass(
+	float x, float y, float w, float h, float r,
+	float a); /* (visuals) the blurred picture under a rect (points) */
+void xi_panel_glass_style(float blur_pt, float sat, float bright, int on);
+int xi_panel_glass_live(void); /* the back end draws it (iOS) and it is on */
+void xi_panel_set_float_page(
+	float x, float y, float w, float h,
+	float s); /* s: drawn at that scale (the page laid out at w / s, h / s) */
+/* Full UI's font of a weight (0 regular, 1 semibold, 2 bold), an ImFont*, or NULL (gui.cpp) */
+void *xi_panel_font(int weight);
+int xi_panel_trusts(void);
+void xi_panel_set_trusts(int on);
+/* the pad's utility row (touch.c): slots set by xi.panel.utility, taps polled by xi.panel.utility_events */
+void xi_panel_util_set(int i, const char *label, float cd, int lit, int warn,
+		       int used);
+int xi_panel_util_get(int i, char *label, int n, float *cd, int *lit,
+		      int *warn); /* (round 14) the band's Utility */
+int xi_panel_util_run_get(int *lit);
+void xi_panel_util_event(int slot, int kind);
+int xi_panel_util_pop(int *slot, int *kind);
+void xi_panel_util_run_set(int owned, int lit);
+int xi_panel_land(void);
+int xi_panel_fan(void);
+int xi_panel_strip(void);
+void xi_panel_frame(void);
 
 /* --- hooks and chat (hooks.c) --------------------------------------------- */
 
@@ -180,6 +249,8 @@ int xi_chat_input_open(void);
  */
 int xi_chat_typing(void);
 void xi_chat_set_input(const char *text);
+/* (typing lane) the line state, raw, for the log (-1 unreadable) */
+int xi_chat_line_state(void);
 /*
  * Queues a whole packet, header included, for the next buffer. The addons
  * handle it there.

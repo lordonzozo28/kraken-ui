@@ -1,6 +1,7 @@
 /* Draws the screens on the graphics back end. See uidraw.h. */
 #include <SDL3/SDL.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -245,6 +246,17 @@ void uidraw_begin(uint32_t clear, int *w, int *h)
 		g_bb = gfx_tex_create(GFX_TEX_2D, FMT_X8R8G8B8, (uint32_t)pw,
 				      (uint32_t)ph, 1, GFX_USE_RT);
 		g_bw = pw, g_bh = ph;
+		/* what the window was given (a phone turning, a foldable opening): its points and pixels, the safe
+         * area and the display's, to tell a window smaller than its screen from one drawn into wrong */
+		int ww = 0, wh = 0;
+		SDL_Rect safe = { 0 }, disp = { 0 };
+		SDL_GetWindowSize(g_window, &ww, &wh);
+		SDL_GetWindowSafeArea(g_window, &safe);
+		SDL_GetDisplayBounds(SDL_GetDisplayForWindow(g_window), &disp);
+		fprintf(stderr,
+			"[uidraw] window %dx%d points, %dx%d pixels; safe %dx%d at %d,%d; display %dx%d\n",
+			ww, wh, pw, ph, safe.w, safe.h, safe.x, safe.y, disp.w,
+			disp.h);
 	}
 	gfx_set_targets(g_bb, 0, 0, NULL);
 	uint32_t vp[6] = { 0, 0, (uint32_t)pw, (uint32_t)ph, 0, 0x3F800000u };

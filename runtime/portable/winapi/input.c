@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "input.h"
+#include "padface.h"
 #include "runtime.h"
 
 #define RING 1024
@@ -590,13 +591,186 @@ static Sint16 pad_axis(SDL_Gamepad *p, SDL_GamepadAxis a)
 	return SDL_GetGamepadAxis(p, a);
 }
 
+/* --- (fullui-pad) the face buttons by position, a controller's own remap (padface.h) ---------------- */
+_Static_assert(PADFACE_SDL_SOUTH == SDL_GAMEPAD_BUTTON_SOUTH &&
+		       PADFACE_SDL_EAST == SDL_GAMEPAD_BUTTON_EAST &&
+		       PADFACE_SDL_WEST == SDL_GAMEPAD_BUTTON_WEST &&
+		       PADFACE_SDL_NORTH == SDL_GAMEPAD_BUTTON_NORTH,
+	       "padface.h: SDL's face buttons");
+#if defined(SDL_PLATFORM_IOS) || defined(SDL_PLATFORM_TVOS)
+enum {
+	PAD_IOS = 1
+}; /* SDL's driver there is iOS's Game Controller framework, which names an 8BitDo's buttons by letter */
+#else
+enum { PAD_IOS = 0 };
+#endif
+static SDL_Mutex *g_cfg_lock;
+static PadCfg g_cfg[PADCFG_MAX];
+static int g_ncfg;
+static char g_cfg_path[1024];
+
+static void cfg_lock(void)
+{
+	if (!g_cfg_lock)
+		g_cfg_lock = SDL_CreateMutex();
+	SDL_LockMutex(g_cfg_lock);
+}
+static void cfg_unlock(void)
+{
+	SDL_UnlockMutex(g_cfg_lock);
+}
+
+/* under the lock: name's saved settings, or NULL */
+static PadCfg *cfg_find(const char *name)
+{
+	for (int i = 0; name && i < g_ncfg; ++i)
+		if (!strcmp(g_cfg[i].name, name))
+			return &g_cfg[i];
+	return NULL;
+}
+
+void input_pad_config_load(const char *path)
+{
+	SDL_strlcpy(g_cfg_path, path ? path : "", sizeof g_cfg_path);
+	FILE *f = path ? fopen(path, "r") : NULL;
+	cfg_lock();
+	g_ncfg = 0;
+	char line[256];
+	while (f && fgets(line, sizeof line, f) && g_ncfg < PADCFG_MAX) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (padcfg_parse(&g_cfg[g_ncfg], line)) {
+			rt_log("[recomp] input: controller %s: face buttons %s%s\n",
+			       g_cfg[g_ncfg].name,
+			       padface_word(g_cfg[g_ncfg].face),
+			       padcfg_is_default(&g_cfg[g_ncfg]) ?
+				       "" :
+				       ", its own remap");
+			++g_ncfg;
+		}
+	}
+	cfg_unlock();
+	if (f)
+		fclose(f);
+}
+
+int input_pad_config(const char *name, PadCfg *out)
+{
+	cfg_lock();
+	PadCfg *c = cfg_find(name);
+	if (c)
+		*out = *c;
+	else
+		padcfg_default(out, name);
+	cfg_unlock();
+	return c != NULL;
+}
+
+int input_pad_face_now(const char *name)
+{
+	cfg_lock();
+	PadCfg *c = cfg_find(name);
+	int face = c ? c->face : PADFACE_AUTO;
+	cfg_unlock();
+	return face == PADFACE_AUTO ? padface_auto(name, PAD_IOS) : face;
+}
+
+void input_pad_config_set(const PadCfg *in)
+{
+	if (!in || !in->name[0])
+		return;
+	cfg_lock();
+	PadCfg *c = cfg_find(in->name);
+	if (padcfg_is_default(in)) {
+		if (c) /* forgotten: the last one in its place */
+			*c = g_cfg[--g_ncfg];
+	} else if (c)
+		*c = *in;
+	else if (g_ncfg < PADCFG_MAX)
+		g_cfg[g_ncfg++] = *in;
+	FILE *f = g_cfg_path[0] ? fopen(g_cfg_path, "w") : NULL;
+	for (int i = 0; f && i < g_ncfg; ++i) {
+		char line[256];
+		if (padcfg_format(&g_cfg[i], line, sizeof line))
+			fputs(line, f);
+	}
+	cfg_unlock();
+	if (f)
+		fclose(f);
+	char codes[80];
+	padcfg_codes_format(in, codes, sizeof codes);
+	rt_log("[recomp] input: controller %s: face buttons %s (read as %s), codes %s\n",
+	       in->name, padface_word(in->face),
+	       padface_word(input_pad_face_now(in->name)), codes);
+}
+
+/* the face layout pad p is read with: ours (the touch controls', SDL's virtual pad) always by position */
+static int face_layout(SDL_Gamepad *p)
+{
+	if (SDL_IsJoystickVirtual(SDL_GetGamepadID(p)))
+		return PADFACE_POSITION;
+	return input_pad_face_now(SDL_GetGamepadName(p));
+}
+
+const char *input_pad_real_name(void)
+{
+	int n = 0;
+	SDL_JoystickID *ids = SDL_GetGamepads(&n);
+	const char *name = NULL;
+	for (int i = 0; ids && i < n && !name; ++i)
+		if (!SDL_IsJoystickVirtual(ids[i]))
+			name = SDL_GetGamepadNameForID(ids[i]);
+	SDL_free(ids);
+	return name;
+}
+
+/* button b of pad p by POSITION: a LABELS pad's face buttons read where they are */
+static bool pad_button_as(SDL_Gamepad *p, SDL_GamepadButton b, int layout)
+{
+	return !SDL_GetAtomicInt(&g_hold) &&
+	       SDL_GetGamepadButton(p, (SDL_GamepadButton)padface_read((int)b,
+								       layout));
+}
 static bool pad_button(SDL_Gamepad *p, SDL_GamepadButton b)
 {
-	if (SDL_GetAtomicInt(&g_hold))
-		return false;
 	if (b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER && zoom_on())
-		return g_zstate == Z_PASS || rt_monotonic_ns() < g_ztap_until;
-	return SDL_GetGamepadButton(p, b);
+		return !SDL_GetAtomicInt(&g_hold) &&
+		       (g_zstate == Z_PASS || rt_monotonic_ns() < g_ztap_until);
+	return pad_button_as(p, b,
+			     padface_pos((int)b) >= 0 ? face_layout(p) :
+							PADFACE_POSITION);
+}
+
+/* the first face presses of a real controller, in the log: what SDL said and the position read, to see a new
+ * controller's layout on a device (a few a connection) */
+static void face_log(SDL_Gamepad *p, int layout)
+{
+	static SDL_JoystickID seen;
+	static int left;
+	static unsigned last;
+	SDL_JoystickID id = SDL_GetGamepadID(p);
+	if (SDL_IsJoystickVirtual(id))
+		return;
+	if (id != seen)
+		seen = id, left = 12, last = 0;
+	unsigned now = 0;
+	for (int b = 0; b < PADFACE_N; ++b)
+		now |= SDL_GetGamepadButton(p, (SDL_GamepadButton)b) ? 1u << b :
+								       0;
+	for (int b = 0; left > 0 && b < PADFACE_N; ++b)
+		if ((now & ~last) & (1u << b)) {
+			int pos = -1;
+			for (int q = 0; q < PADFACE_N; ++q)
+				if (padface_reported(q, layout) == b)
+					pos = q;
+			--left;
+			rt_log("[recomp] input: %s pressed SDL %s: read as its %s button (face buttons %s)\n",
+			       SDL_GetGamepadName(p),
+			       SDL_GetGamepadStringForButton(
+				       (SDL_GamepadButton)b),
+			       pos >= 0 ? PADFACE[pos].name : "?",
+			       padface_word(layout));
+		}
+	last = now;
 }
 
 static uint32_t pad_pov(SDL_Gamepad *p)
@@ -645,16 +819,25 @@ int input_xpad(int index, XPad *x)
 		{ SDL_GAMEPAD_BUTTON_RIGHT_STICK, 0x0080 },
 		{ SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 0x0100 },
 		{ SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, 0x0200 },
-		{ SDL_GAMEPAD_BUTTON_SOUTH, 0x1000 },
-		{ SDL_GAMEPAD_BUTTON_EAST, 0x2000 },
-		{ SDL_GAMEPAD_BUTTON_WEST, 0x4000 },
-		{ SDL_GAMEPAD_BUTTON_NORTH, 0x8000 },
 	};
+	int layout = face_layout(p);
 	for (size_t i = 0; i < sizeof MAP / sizeof MAP[0]; ++i)
-		if (pad_button(p, MAP[i].b))
+		if (pad_button_as(p, MAP[i].b, layout))
 			x->buttons |= MAP[i].bit;
+	for (int pos = 0; pos < PADFACE_N;
+	     ++pos) /* the face buttons by position: padface.h's table, the touch controls' too */
+		if (pad_button_as(p, (SDL_GamepadButton)PADFACE[pos].sdl,
+				  layout))
+			x->buttons |= PADFACE[pos].xbit;
 	x->lt = (uint8_t)(pad_axis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) >> 7);
 	x->rt = (uint8_t)(pad_axis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >> 7);
+	if (!SDL_IsJoystickVirtual(SDL_GetGamepadID(p))) {
+		face_log(p, layout);
+		PadCfg c;
+		if (input_pad_config(SDL_GetGamepadName(p),
+				     &c)) /* the player's own remap, if any */
+			padcfg_apply(&c, &x->buttons, &x->lt, &x->rt);
+	}
 	x->lx = pad_axis(p, SDL_GAMEPAD_AXIS_LEFTX);
 	x->ly = flip(pad_axis(
 		p, SDL_GAMEPAD_AXIS_LEFTY)); /* SDL: down is positive */

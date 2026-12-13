@@ -52,3 +52,12 @@ void frame_motion(float pos[3], float cam[6]);
 void frame_display_pace(int on);
 int frame_display_able(void);
 void frame_display_status(char *out, size_t n);
+/* The third-person camera's distance as a multiple of the game's (touch.c's pinch on the game): its
+ * 3-6 range, and the battle camera's, times k (FRAME_CAM_ZOOM_MIN..MAX). 1 is the game's own. Builds
+ * without the camera's distance sites (meta/builds.json cam_min*, cam_max*) keep the game's distance:
+ * frame_cam_zoom_supported() 0. */
+#define FRAME_CAM_ZOOM_MIN 0.4f
+#define FRAME_CAM_ZOOM_MAX 3.0f
+void frame_cam_zoom(float k);
+float frame_cam_zoom_get(void);
+int frame_cam_zoom_supported(void);

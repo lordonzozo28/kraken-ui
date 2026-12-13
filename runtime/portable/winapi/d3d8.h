@@ -41,6 +41,11 @@ void d3d8_backbuffer_size(uint32_t *w, uint32_t *h);
 /* The device's current transform (D3DTS_*) and render state as the game last set them (read only;
  * the addon host's Direct3D for addons): 0 before the device exists. */
 int d3d8_get_transform(uint32_t ts, float m[16]);
+/* (r17f) a world point (D3D's axes) to the picture: u, v in 0..1 of the viewport, the eye's depth; 0 behind the eye
+ * or before the scene's camera is known */
+int d3d8_scene_project(const float p[3], float *u, float *v, float *depth);
+int d3d8_scene_cam_age(
+	void); /* (visuals) presents since the camera was taken (0: this frame's), -1 none */
 int d3d8_get_render_state(uint32_t rs, uint32_t *v);
 /*
  * The player's place in the world for the grass (d3d8_grass.inc), or NULL for
@@ -1378,3 +1383,40 @@ unsigned int d3d8_zgx_lmake(const struct D3d8ZgxOwe *at, uint32_t prim,
 /* the last native draw's lit half (the device's belief at the close) */
 const struct GfxNative *d3d8_zgx_zone_of(const void *owner);
 #endif
+
+/* Full UI (FFXI_FULLUI; host/modern.c): tex the game's menu target (its IDirect3DTexture8*, 0 none).
+ * Its draws onto the back buffer are skipped unless keep_on_screen, and d3d8_fullui_texture lends its
+ * GPU texture (NULL when there is none), with the size the game sees. d3d8_fullui_skipped: how many
+ * draws were skipped. */
+void d3d8_fullui_menu(uint32_t tex, int keep_on_screen);
+void d3d8_fullui_menu_box(
+	const float *
+		r); /* (12-11h) x0 y0 x1 y1 (fractions of the back buffer) the menus' target is fitted into while Full UI is on (host/fu_safebox.h); NULL: as the game lays it */
+void d3d8_fullui_menu_clip(
+	const float *
+		r); /* (r17j) u0 v0 u1 v1 of the target shown while it is kept; NULL all */
+void d3d8_fullui_menu_clips(
+	const float (*r)[4],
+	int n); /* (toggles) several parts at once (game's own HUD windows); 0 none */
+GfxTex *d3d8_fullui_texture(uint32_t *w, uint32_t *h);
+uint64_t d3d8_fullui_skipped(void);
+/* (round 9) the sprite quads (DrawPrimitiveUP strips of four XYZRHW vertices) the game drew INTO the menu target
+ * the frame before: their boxes in the menus' pixels, whether the texture is a font sheet (a glyph table), the
+ * colour. host/modern.c tells a lifted window's rows with drawn lettering from empty slots by them.
+ * d3d8_fullui_quads_frame: a new frame's list (the last one kept for reading). Game's thread. */
+/* (fullui-model) and where in its texture: u0..v1 the texture coordinates' box (fractions), tw x th the texture's
+ * size as the game made it (0 untextured), tex its COM pointer (one texture's quads share it): xi.ui.model reads the
+ * menu font's letters back from them (host/fullui_text.h) */
+typedef struct D3d8FuQuad {
+	int16_t x0, y0, x1, y1;
+	uint8_t font;
+	uint32_t col;
+	float u0, v0, u1, v1;
+	uint16_t tw, th;
+	uint32_t tex;
+} D3d8FuQuad;
+void d3d8_fullui_quads_frame(void);
+/* (r17g) where the game drew the menus' target on the picture: out = x0 y0 x1 y1 (fractions of the back buffer) and
+ * u0 v0 u1 v1 (of the target); 0 until it has been seen (taps on a game window shown as it is) */
+int d3d8_fullui_composite(float out[8]);
+const D3d8FuQuad *d3d8_fullui_quads(int *n);

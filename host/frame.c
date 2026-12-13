@@ -51,7 +51,7 @@
 #include "addons/game.h"
 #include "build.h"
 #include "frametrace.h"
-#include "gfx.h"
+#include "../runtime/portable/gfx.h"
 #include "gthread.h"
 #include "pace.h"
 #include "plat.h"
@@ -94,6 +94,89 @@ static const uint32_t WAIT_SITES[] = {
 	FFXI_FRAME_WAIT_SITES
 }; /* the lobby's counted waits */
 #endif
+
+/* --- the camera's distance (frame_cam_zoom) --------------------------------------------------------
+ * The game keeps the third-person camera between 3 and 6 from what it looks at, and the battle camera
+ * at 7.2 plus up to 8.6; the 3.0 and 6.0 are pooled literals that dozens of unrelated functions also
+ * read, so the literals are never written. Each camera instruction that reads one (the sites XICamera
+ * found, docs: github.com/Hokuten85/XICamera; meta/builds.json cam_*) gets a hook that puts k into the
+ * value it works with instead: before an fmul by the literal, st0 times k (the product is st0 * 3k);
+ * before an fcomp, st0 over k (st0 against 3k); after an fld of it, st0 times k; before an fcom, st0
+ * over k and after it times k again (the same k: it may change between); before an fsub or fadd of it,
+ * the difference added. All of it only while k is not 1. */
+static volatile float g_cam_zoom = 1.0f;
+void frame_cam_zoom(float k)
+{
+	g_cam_zoom = k < FRAME_CAM_ZOOM_MIN ? FRAME_CAM_ZOOM_MIN :
+		     k > FRAME_CAM_ZOOM_MAX ? FRAME_CAM_ZOOM_MAX :
+					      k;
+}
+float frame_cam_zoom_get(void)
+{
+	return g_cam_zoom;
+}
+
+#if defined(FFXI_HOOK_CAM_MIN1) && defined(FFXI_HOOK_CAM_MIN2) &&      \
+	defined(FFXI_HOOK_CAM_MIN2B) && defined(FFXI_HOOK_CAM_MIN3) && \
+	defined(FFXI_HOOK_CAM_MIN4) && defined(FFXI_HOOK_CAM_MIN5) &&  \
+	defined(FFXI_HOOK_CAM_MIN6) && defined(FFXI_HOOK_CAM_MIN7) &&  \
+	defined(FFXI_HOOK_CAM_MAX1) && defined(FFXI_HOOK_CAM_MAX2) &&  \
+	defined(FFXI_HOOK_CAM_MAX3) && defined(FFXI_HOOK_CAM_MAX4) &&  \
+	defined(FFXI_HOOK_CAM_MAX5) && defined(FFXI_HOOK_CAM_MAX6) &&  \
+	defined(FFXI_HOOK_CAM_MAX7) && defined(FFXI_HOOK_CAM_MAX8) &&  \
+	defined(FFXI_HOOK_CAM_BMIN) && defined(FFXI_HOOK_CAM_BMAX)
+#define HAVE_CAM_ZOOM 1
+extern GuestFn rt_hook_cam_min1, rt_hook_cam_min2, rt_hook_cam_min2b,
+	rt_hook_cam_min3, rt_hook_cam_min4, rt_hook_cam_min5, rt_hook_cam_min6,
+	rt_hook_cam_min7, rt_hook_cam_max1, rt_hook_cam_max2, rt_hook_cam_max3,
+	rt_hook_cam_max4, rt_hook_cam_max5, rt_hook_cam_max6, rt_hook_cam_max7,
+	rt_hook_cam_max8, rt_hook_cam_bmin, rt_hook_cam_bmax;
+static float g_cam_fcom_k =
+	1.0f; /* the k an fcom's st0 was divided by, for the hook after it */
+static void cz_mul(Guest *g)
+{
+	float k = g_cam_zoom;
+	if (k != 1.0f)
+		ST(0) *= k;
+}
+static void cz_div(Guest *g)
+{
+	float k = g_cam_zoom;
+	if (k != 1.0f)
+		ST(0) /= k;
+}
+static void cz_fcom(Guest *g)
+{
+	g_cam_fcom_k = g_cam_zoom;
+	if (g_cam_fcom_k != 1.0f)
+		ST(0) /= g_cam_fcom_k;
+}
+static void cz_fcom_after(Guest *g)
+{
+	if (g_cam_fcom_k != 1.0f)
+		ST(0) *= g_cam_fcom_k;
+}
+static void cz_fsub6(Guest *g) /* fsub [6.0]: st0 - 6k */
+{
+	float k = g_cam_zoom;
+	if (k != 1.0f)
+		ST(0) -= 6.0 * ((double)k - 1.0);
+}
+static void cz_fadd_battle(Guest *g) /* fadd [8.6]: st0 + 8.6k */
+{
+	float k = g_cam_zoom;
+	if (k != 1.0f)
+		ST(0) += (double)8.6f * ((double)k - 1.0);
+}
+#endif
+int frame_cam_zoom_supported(void)
+{
+#if HAVE_CAM_ZOOM
+	return 1;
+#else
+	return 0;
+#endif
+}
 
 static int
 	g_on; /* this frame: the player's uncapped frame rate, the real delta handed out */
@@ -1182,6 +1265,24 @@ void frame_setup(void)
 	rt_log("[recomp] frame: build %s has no wait-for-the-server site (tools/version/frame_sites.py); an uncapped zone change "
 	       "can time out (FFXI-3001)\n",
 	       FFXI_BUILD);
+#endif
+#if HAVE_CAM_ZOOM
+	rt_hook_cam_min1 = cz_mul; /* fmul [3.0] */
+	rt_hook_cam_min2 = cz_fcom; /* fcom [3.0] */
+	rt_hook_cam_min2b = cz_fcom_after; /* the fnstsw after it */
+	rt_hook_cam_min3 = cz_div; /* fcomp [3.0] */
+	rt_hook_cam_min4 = cz_mul; /* after fld [3.0] */
+	rt_hook_cam_min5 = cz_div; /* fcomp [3.0] */
+	rt_hook_cam_min6 = cz_mul; /* after fld [3.0] */
+	rt_hook_cam_min7 = cz_mul; /* fmul [3.0], the battle camera's */
+	rt_hook_cam_max1 = cz_mul; /* after fld [6.0] */
+	rt_hook_cam_max2 = cz_mul; /* after fld [6.0] */
+	rt_hook_cam_max3 = cz_mul, rt_hook_cam_max4 = cz_mul,
+	rt_hook_cam_max5 = cz_mul, rt_hook_cam_max6 = cz_mul; /* fmul [6.0] */
+	rt_hook_cam_max7 = cz_div; /* fcomp [6.0] */
+	rt_hook_cam_max8 = cz_fsub6; /* fsub [6.0] */
+	rt_hook_cam_bmin = cz_mul; /* after fld [7.2] */
+	rt_hook_cam_bmax = cz_fadd_battle; /* fadd [8.6] */
 #endif
 #if HAVE_FRAME
 	memset(g_dt_cache, 0, sizeof(g_dt_cache));

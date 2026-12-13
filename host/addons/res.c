@@ -917,11 +917,34 @@ static void convert(Out *o, const uint8_t *s, size_t n, int flags, int depth)
 		if (b == 0x0A || b == 0x07) {
 			put(o, "\n", 1);
 			++i;
+		} else if (b == 0x7F && i + 1 < n &&
+			   (s[i + 1] == 0x31 || i + 2 >= n)) {
+			/* (r17o, Onzozo: "There is a 1 at the end of every thing") 0x7F 0x31, the code every chat / talk line ends
+             * with (the phone's session tapes, 2026-12-09), is two bytes; and a code with too few bytes left is taken
+             * whole, never its parameter left as a letter */
+			size_t k = s[i + 1] == 0x31 ? 2 : n - i;
+			if (keep)
+				put(o, (const char *)s + i, k);
+			i += k;
 		} else if (b == 0x7F && i + 2 < n) {
 			/* A dialog code with one argument byte. */
 			if (keep)
 				put(o, (const char *)s + i, 3);
 			i += 3;
+		} else if ((b == 0x1E || b == 0x1F) && i + 1 < n) {
+			/* (r17o) a colour code and its parameter byte, whole: the parameter (0x88, 0x8D...) read as a Shift-JIS
+             * lead ate the next letter ("Executing" as U+FFFD "xecuting") */
+			if (keep)
+				put(o, (const char *)s + i, 2);
+			i += 2;
+		} else if (b == 0x87 && i + 1 < n &&
+			   (s[i + 1] == 0xB2 || s[i + 1] == 0xB3)) {
+			/* (r17o) the game's own open / close bracket (Records of Eminence objectives, Kupowers): not in CP932 */
+			if (keep)
+				put(o, (const char *)s + i, 2);
+			else
+				put_cp(o, s[i + 1] == 0xB2 ? 0x201Cu : 0x201Du);
+			i += 2;
 		} else if (b < 0x20 || b == 0x7F) {
 			if (keep || b == 0x09)
 				put(o, (const char *)s + i, 1);
@@ -2023,4 +2046,138 @@ void res_init(const char *game_dir, const char *const *overlays,
 void res_set_default_lang(int lang)
 {
 	g_default_lang = lang == RES_LANG_JA ? RES_LANG_JA : RES_LANG_EN;
+}
+
+/* ---- UTF-8 to the game's Shift-JIS (r17m: what Full UI's iOS bar sends) ----------------------------------------- */
+typedef struct ResRev {
+	uint32_t cp;
+	uint16_t sjis;
+} ResRev;
+static ResRev *g_res_rev;
+static size_t g_res_nrev;
+static int res_rev_cmp(const void *a, const void *b)
+{
+	uint32_t x = ((const ResRev *)a)->cp, y = ((const ResRev *)b)->cp;
+	if (x != y)
+		return x < y ? -1 : 1;
+	uint16_t p = ((const ResRev *)a)->sjis, q = ((const ResRev *)b)->sjis;
+	return p < q ? -1 :
+		       p > q; /* (the lowest code first: CP932's NEC row before its IBM duplicates) */
+}
+static void res_rev_build(void)
+{
+	if (g_res_rev)
+		return;
+	ResRev *r = (ResRev *)malloc(sizeof(ResRev) * 64 * 190);
+	if (!r)
+		return;
+	size_t n = 0;
+	for (unsigned lead = 0x81; lead <= 0xFC; ++lead) {
+		if (lead > 0x9F && lead < 0xE0)
+			continue;
+		for (unsigned trail = 0x40; trail <= 0xFC; ++trail) {
+			uint32_t cp = lead == 0x85 ?
+					      ffxi_latin((uint8_t)trail) :
+					      res_sjis_char((uint8_t)lead,
+							    (uint8_t)trail);
+			if (cp && cp != 0xFFFD && n < 64 * 190)
+				r[n++] = (ResRev){ cp, (uint16_t)(lead << 8 |
+								  trail) };
+		}
+	}
+	qsort(r, n, sizeof *r, res_rev_cmp);
+	g_res_nrev = n;
+	g_res_rev = r;
+}
+static const ResRev *res_rev_find(uint32_t cp)
+{
+	size_t lo = 0, hi = g_res_nrev;
+	while (lo < hi) /* the first entry for cp (lowest code) */
+	{
+		size_t mid = (lo + hi) / 2;
+		if (g_res_rev[mid].cp < cp)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo < g_res_nrev && g_res_rev[lo].cp == cp ? &g_res_rev[lo] :
+							   NULL;
+}
+
+size_t res_sjis_from_utf8(const char *in, char *out, size_t cap)
+{
+	const uint8_t *s = (const uint8_t *)in;
+	size_t n = in ? strlen(in) : 0, w = 0;
+#define RES_PUT(b)                          \
+	do {                                \
+		if (w + 1 < cap)            \
+			out[w] = (char)(b); \
+		++w;                        \
+	} while (0)
+	for (size_t i = 0; i < n;) {
+		uint8_t c = s[i];
+		if (c < 0x80) {
+			RES_PUT(c);
+			++i;
+			continue;
+		}
+		int k = (c >= 0xC2 && c <= 0xDF) ? 1 :
+			(c >= 0xE0 && c <= 0xEF) ? 2 :
+			(c >= 0xF0 && c <= 0xF4) ? 3 :
+						   -1;
+		uint32_t cp = 0;
+		int ok = k > 0 && i + (size_t)k < n + 1;
+		if (ok) {
+			cp = c & (0x3Fu >> k);
+			for (int j = 1; j <= k; ++j) {
+				if (i + (size_t)j >= n ||
+				    (s[i + j] & 0xC0) != 0x80) {
+					ok = 0;
+					break;
+				}
+				cp = cp << 6 | (s[i + j] & 0x3Fu);
+			}
+		}
+		if (!ok) {
+			RES_PUT('?'); /* a stray byte */
+			++i;
+			continue;
+		}
+		i += (size_t)k + 1;
+		if (cp >= 0xFE00 &&
+		    cp <= 0xFE0F) /* variation selectors (emoji presentation): nothing */
+			continue;
+		if (cp ==
+		    0x200D) /* a zero-width joiner (emoji sequences): nothing */
+			continue;
+		if (cp >= 0xFF61 &&
+		    cp <= 0xFF9F) /* half-width kana: one byte */
+		{
+			RES_PUT(0xA1 + (cp - 0xFF61));
+			continue;
+		}
+		if (cp == 0x2019 ||
+		    cp == 0x2018) /* iOS's smart quotes: the game's apostrophe */
+		{
+			RES_PUT('\'');
+			continue;
+		}
+		if (cp == 0x201C || cp == 0x201D) {
+			RES_PUT('"');
+			continue;
+		}
+		res_rev_build();
+		const ResRev *r = g_res_rev ? res_rev_find(cp) : NULL;
+		if (r) {
+			if (w + 2 < cap)
+				out[w] = (char)(r->sjis >> 8),
+				out[w + 1] = (char)(r->sjis & 0xFF);
+			w += 2;
+		} else
+			RES_PUT('?'); /* no Shift-JIS for it (an emoji): a ? in its place, never raw UTF-8 */
+	}
+#undef RES_PUT
+	if (cap)
+		out[w < cap ? w : cap - 1] = 0;
+	return w;
 }

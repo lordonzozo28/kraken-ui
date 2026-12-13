@@ -237,7 +237,20 @@ CGRect UIKit_ComputeViewFrame(SDL_Window *window, UIScreen *screen)
      * https://bugzilla.libsdl.org/show_bug.cgi?id=3505
      * https://bugzilla.libsdl.org/show_bug.cgi?id=3465
      * https://forums.developer.apple.com/thread/65337 */
-    UIInterfaceOrientation orient = [UIApplication sharedApplication].statusBarOrientation;
+    /* XI on Anything: the window's scene says how it is turned; the status bar's orientation (deprecated)
+     * is stale with the scene life cycle, and flipped a landscape window's view upright (an iPhone Duo
+     * opened, held sideways: the view 669x951 in a 951x669 window, black beside it). Kept if vendored again. */
+    UIInterfaceOrientation orient = UIInterfaceOrientationUnknown;
+    if (data != nil && data.uiwindow != nil && data.uiwindow.windowScene != nil) {
+        if (@available(iOS 16.0, *)) {
+            orient = data.uiwindow.windowScene.effectiveGeometry.interfaceOrientation;
+        } else {
+            orient = data.uiwindow.windowScene.interfaceOrientation;
+        }
+    }
+    if (orient == UIInterfaceOrientationUnknown) {
+        orient = [UIApplication sharedApplication].statusBarOrientation;
+    }
     BOOL landscape = UIInterfaceOrientationIsLandscape(orient) ||
                     !(UIKit_GetSupportedOrientations(window) & (UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown));
     BOOL fullscreen = CGRectEqualToRect(screen.bounds, frame);

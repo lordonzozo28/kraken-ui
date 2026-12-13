@@ -61,6 +61,8 @@ static const char *const KNOWN_DLLS[] = {
 	"dpnhpast.dll",
 	/* the game folder's XInput wrapper; its exports are dinput.c's XInput shims */
 	"xinputdll.dll",
+	/* PlayOnline's core: its network check (the interfaces' addresses) and traffic counters */
+	"iphlpapi.dll",
 	NULL,
 };
 
@@ -88,7 +90,7 @@ static int known_dll(const char *name)
 
 /* Translated modules mapped besides FFXiMain (FFXi.dll): their handle is their load base. */
 static struct {
-	char name[64];
+	char name[260]; /* a name, or a full guest path (then its file name is the name) */
 	uint32_t base;
 } g_mods[4];
 static unsigned g_nmods;
@@ -115,7 +117,7 @@ static uint32_t module_handle(const char *name)
 	if (!stricmp_(base_name(name), "FFXiMain.dll"))
 		return rt_image_base;
 	for (unsigned i = 0; i < g_nmods; ++i)
-		if (!stricmp_(base_name(name), g_mods[i].name))
+		if (!stricmp_(base_name(name), base_name(g_mods[i].name)))
 			return g_mods[i].base;
 	int k = known_dll(name);
 	return k < 0 ? 0 : MODULE_BASE + (uint32_t)k * MODULE_STRIDE;
@@ -197,6 +199,10 @@ static void sh_GetModuleFileNameA(Guest *g)
 	char path[700];
 	if (h == rt_image_base)
 		snprintf(path, sizeof path, "%s\\FFXiMain.dll", g_game_dir);
+	else if (added_module(h) && strchr(added_module(h), '\\'))
+		snprintf(
+			path, sizeof path, "%s",
+			added_module(h)); /* where it really is (polcore.dll) */
 	else if (added_module(h))
 		snprintf(path, sizeof path, "%s\\%s", g_game_dir,
 			 added_module(h));

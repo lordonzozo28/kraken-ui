@@ -61,6 +61,9 @@
 #endif
 #include "d3d8_cmd.h" /* the D3D calls recorded for a worker thread (FFXI_D3D_WORKER), or run at once */
 
+/* presents so far: the camera's age (d3d8_scene_cam_age) */
+static uint64_t g_presents;
+
 /* --- the worker's side (d3d8_cmd.h) -------------------------------------------------------------------------- */
 /* the records */
 enum {
@@ -3698,6 +3701,7 @@ static void present_back(Guest *g)
 	scene_present();
 	ui_present();
 	lc_present();
+	g_presents++;
 	Obj *bb = obj(g_dev.backbuffer);
 	if (g_overlay && bb && bb->gpu)
 		g_overlay(bb->gpu, bb->width, bb->height);
@@ -3921,6 +3925,7 @@ static void IDirect3DDevice8_Present(Guest *g)
 		g_after_present();
 		fixes_frame();
 	}
+	g_presents++;
 	RET(D3D_OK, 5);
 }
 
@@ -3986,6 +3991,39 @@ uint32_t d3d8_window(void)
 static int front_side(void)
 {
 	return g_w.threaded && !d3dw_on_worker() && !g_dev.rec;
+}
+
+/* (r17f) the world's camera as the scene took it (the frame's first fogged, depth-writing fixed-function draw: the
+ * effects' camera), kept past the frame's end for Full UI's tap targets on the picture */
+static struct {
+	float view[16], proj[16];
+	int ok;
+	uint64_t at;
+} g_cam_last;
+/* (visuals) presents since the camera was taken: 0 when this frame's world gave it (Full UI's chips are projected in
+ * the present, after the world: same frame), more on a frame that drew no world (a menu, a fade): a stale camera */
+int d3d8_scene_cam_age(void)
+{
+	return g_cam_last.ok ? (int)(g_presents - g_cam_last.at) : -1;
+}
+int d3d8_scene_project(const float p[3], float *u, float *v, float *depth)
+{
+	if (!g_cam_last.ok)
+		return 0;
+	const float *V = g_cam_last.view;
+	const float *P = g_cam_last.proj;
+	float t[4], c[4];
+	for (int i = 0; i < 4; ++i) /* row vectors, as D3D: p * view * proj */
+		t[i] = p[0] * V[i] + p[1] * V[4 + i] + p[2] * V[8 + i] +
+		       V[12 + i];
+	for (int i = 0; i < 4; ++i)
+		c[i] = t[0] * P[i] + t[1] * P[4 + i] + t[2] * P[8 + i] +
+		       t[3] * P[12 + i];
+	if (c[3] <= 0.05f) /* behind the eye (or on it) */
+		return 0;
+	*u = c[0] / c[3] * 0.5f + 0.5f, *v = 0.5f - c[1] / c[3] * 0.5f,
+	*depth = c[3];
+	return 1;
 }
 
 int d3d8_get_transform(uint32_t ts, float m[16])
@@ -7235,6 +7273,14 @@ static uint32_t inset_quad(uint32_t data, const Obj *t)
 	return buf;
 }
 
+static uint32_t g_fullui_menu; /* (Full UI: below) */
+static float g_fu_box
+	[4]; /* (12-11h) the menu target's box on the back buffer (fractions), host/fu_safebox.h */
+static int g_fu_box_on;
+static void fullui_note_quad(uint32_t data, const Obj *t);
+static void fullui_note_composite(uint32_t data);
+static uint32_t fullui_box_quad(uint32_t data);
+
 /*
  * The menus' enlarged target (native_size) drawn back over the screen. FFXI
  * draws its menu target as a quad from 0,0 with UVs 0..1, which as Direct3D 8
@@ -7380,6 +7426,16 @@ static void draw_up(uint32_t prim, uint32_t count, uint32_t data,
 		      s->vs == 0x144u && data;
 	Obj *t0 = ui_quad ? cur_tex(0) : NULL;
 	uint32_t halo = 0;
+	if (g_fullui_menu && ui_quad) {
+		/* Full UI: what is drawn into the menus' target, and where */
+		fullui_note_quad(data, t0);
+		if (g_dev.rt == g_dev.backbuffer && s->tex[0] == g_fullui_menu) {
+			/* the whole interface fitted into the safe area */
+			data = fullui_box_quad(data);
+			/* where the menus' target lands on the picture: taps on a game window */
+			fullui_note_composite(data);
+		}
+	}
 
 	if (t0) {
 		if (t0->repl) {
@@ -8895,9 +8951,17 @@ static void ui_target_size(float *w, float *h)
 	*h = t ? (float)t->height : (float)g_dev.pp[1];
 }
 
+static void ui_box_draw(GfxDraw *d, uint32_t first, uint32_t n,
+			uint32_t up_data, uint32_t up_stride, int mark);
 static void ui_squeeze(GfxDraw *d, uint32_t first, uint32_t n, uint32_t up_data,
 		       uint32_t up_stride, int mark)
 {
+	if (g_fu_box_on && g_fullui_menu) {
+		ui_box_draw(
+			d, first, n, up_data, up_stride,
+			mark); /* (12-11h) Full UI's box, not --ui-aspect's squeeze */
+		return;
+	}
 	float s = user32_ui_squeeze(g_dev.hwnd),
 	      sy = user32_ui_squeeze_y(g_dev.hwnd);
 	if (s >= 1.0f && sy >= 1.0f)
@@ -8991,6 +9055,58 @@ static void ui_squeeze(GfxDraw *d, uint32_t first, uint32_t n, uint32_t up_data,
 	ui_map(d, a, b);
 	if (mark)
 		ui_mark((a + b * lo) / W, (a + b * hi) / W, ylo / h, yhi / h);
+}
+
+/* (12-11h) Full UI's box (g_fu_box): the menus' target lands in it as one quad (fullui_box_quad). A draw into the target
+ * is left as it is, marked where it lands on the screen (user32's ui_hit: the finger over the interface is mapped back
+ * through the box); on the back buffer only the game's cursor given over the interface (mark 0) moves with the box - the
+ * world's own draws (the target arrow, names) stay where the game put them */
+static void ui_box_draw(GfxDraw *d, uint32_t first, uint32_t n,
+			uint32_t up_data, uint32_t up_stride, int mark)
+{
+	Obj *rt = obj(g_dev.rt);
+	int into_target = g_dev.rt != g_dev.backbuffer;
+	if (g_dev.rt == g_dev.backbuffer &&
+	    (mark || g_dev.cur.tex[0] == g_fullui_menu))
+		return;
+	if (into_target && !mark)
+		return;
+	uint32_t base, stride, size;
+	if (up_data)
+		base = up_data, stride = up_stride, size = 0xFFFFFFFFu;
+	else {
+		uint32_t st = d->vs.el[GFX_R_POSITION].stream;
+		Obj *b = obj(g_dev.cur.stream[st]);
+		if (!b || !b->mem)
+			return;
+		base = b->mem, stride = g_dev.cur.stride[st], size = b->size;
+	}
+	float lo = 1e30f, hi = -1e30f, ylo = 1e30f, yhi = -1e30f;
+	for (uint32_t i = 0; i < n; ++i) {
+		uint32_t at = (first + i) * stride +
+			      (uint32_t)d->u.offset[GFX_R_POSITION];
+		if (at > size - 8)
+			break;
+		float x = u2f(rd32(base + at)), y = u2f(rd32(base + at + 4));
+		lo = x < lo ? x : lo, hi = x > hi ? x : hi,
+		ylo = y < ylo ? y : ylo, yhi = y > yhi ? y : yhi;
+	}
+	if (lo > hi)
+		return;
+	float W, H;
+	ui_target_size(&W, &H);
+	float bw = g_fu_box[2] - g_fu_box[0], bh = g_fu_box[3] - g_fu_box[1];
+	if (into_target) {
+		(void)rt;
+		if (lo <= 1.0f + W / 256.0f && hi >= W - 1.0f - W / 256.0f &&
+		    ylo <= 1.0f + H / 256.0f && yhi >= H - 1.0f - H / 256.0f)
+			return; /* the dimming behind a menu: not the interface under the finger */
+		ui_mark(g_fu_box[0] + bw * lo / W, g_fu_box[0] + bw * hi / W,
+			g_fu_box[1] + bh * ylo / H, g_fu_box[1] + bh * yhi / H);
+		return;
+	}
+	ui_map_axis(d, 0, g_fu_box[0] * W, bw);
+	ui_map_axis(d, 1, g_fu_box[1] * H, bh);
 }
 
 /* FFXI_DRAWLOG=<path>: while <path>.go exists, the next frame's draws are written to <path> (then
@@ -9556,6 +9672,11 @@ static void scene_note(GfxDraw *d)
 		g_scene.cam_rank = rank, g_scene.cam_draw = g_scene.draws;
 		memcpy(sc->proj, s->xf[3], 64);
 		memcpy(sc->view, s->xf[2], 64);
+		memcpy(g_cam_last.proj, s->xf[3], 64),
+			memcpy(g_cam_last.view, s->xf[2], 64),
+			g_cam_last.ok = 1,
+			g_cam_last.at =
+				g_presents; /* (r17f) Full UI's projection */
 		memcpy(sc->vp, d->vp, sizeof sc->vp);
 		memcpy(sc->ambient, d->u.ambient, 16);
 		memcpy(sc->fogcolor, d->u.fogcolor, 16);
@@ -10379,10 +10500,220 @@ static void probe_draw_log(uint32_t prim, uint32_t n)
 	}
 }
 
+/* Full UI (FFXI_FULLUI, host/modern.c's fullui_frame): the menu target the host names is kept off the
+ * game's picture - its draws onto the back buffer skipped - and lent to the bands' window instead.
+ * 0 (the default): nothing changes. */
+static uint32_t g_fullui_menu;
+static int g_fullui_keep;
+static uint64_t g_fullui_skipped;
+
+void d3d8_fullui_menu_box(const float *r)
+{
+	g_fu_box_on = r != NULL;
+	if (r)
+		memcpy(g_fu_box, r, sizeof g_fu_box);
+	user32_set_ui_box(
+		r); /* the finger mapped back through the same box (user32.c ui_unsqueeze) */
+}
+void d3d8_fullui_menu(uint32_t tex, int keep_on_screen)
+{
+	g_fullui_menu = tex, g_fullui_keep = keep_on_screen;
+	if (!tex && g_fu_box_on)
+		d3d8_fullui_menu_box(
+			NULL); /* Full UI off (or the target made again): the interface as the game lays it */
+}
+
+/* (r17j) while the game draws a window itself (keep_on_screen), the menus' target is shown only inside this part of
+ * it (texture fractions u0 v0 u1 v1: the window and the talk log under it), not the game's own HUD around it (its
+ * party list, its status line: hidden while Full UI is on). NULL: the whole target as before. */
+static float g_fullui_clip[4];
+static int g_fullui_clip_on;
+void d3d8_fullui_menu_clip(const float *r)
+{
+	g_fullui_clip_on = r != NULL;
+	if (r)
+		memcpy(g_fullui_clip, r, sizeof g_fullui_clip);
+}
+/* (toggles) several parts of the target at once (the game's own chat log, party list... a Customize row passed to the
+ * game, with the window in front if any): the target's draw onto the back buffer made once per part, each clipped as
+ * above. n 0: as d3d8_fullui_menu_clip alone. */
+enum { FU_NCLIPS = 6 };
+static float g_fullui_clips[FU_NCLIPS][4];
+static int g_fullui_nclips;
+void d3d8_fullui_menu_clips(const float (*r)[4], int n)
+{
+	g_fullui_nclips = n < 0 ? 0 : n > FU_NCLIPS ? FU_NCLIPS : n;
+	if (g_fullui_nclips)
+		memcpy(g_fullui_clips, r,
+		       sizeof g_fullui_clips[0] * (size_t)g_fullui_nclips);
+}
+
+GfxTex *d3d8_fullui_texture(uint32_t *w, uint32_t *h)
+{
+	Obj *t = g_fullui_menu ? obj(g_fullui_menu) : NULL;
+	if (!t || t->kind != O_TEXTURE || !(t->usage & USAGE_RENDERTARGET) ||
+	    !t->gpu)
+		return NULL;
+	*w = t->width,
+	*h = t->height; /* the game's size (the GPU's may be larger: native_size) */
+	return t->gpu;
+}
+
+uint64_t d3d8_fullui_skipped(void)
+{
+	return g_fullui_skipped;
+}
+
+/* (round 9) the quads drawn into the menu target, two frames' lists (the one being made, the last made) */
+#define FU_NQUADS 2048
+static D3d8FuQuad g_fuq[2][FU_NQUADS];
+static int g_fuq_n[2], g_fuq_cur;
+void d3d8_fullui_quads_frame(void)
+{
+	g_fuq_cur ^= 1;
+	g_fuq_n[g_fuq_cur] = 0;
+}
+const D3d8FuQuad *d3d8_fullui_quads(int *n)
+{
+	*n = g_fuq_n[g_fuq_cur ^ 1];
+	return g_fuq[g_fuq_cur ^ 1];
+}
+/* (r17g) the game's draw of the menus' target onto the back buffer: its box there (fractions of the back buffer) and the
+ * part of the target it shows (texture fractions); known 0 until the game has drawn it so once */
+static float g_fu_comp[8];
+static int g_fu_comp_known;
+static void fullui_note_composite(uint32_t data)
+{
+	Obj *bb = obj(g_dev.backbuffer);
+	if (!bb || !bb->width || !bb->height)
+		return;
+	float xlo = 1e30f, xhi = -1e30f, ylo = 1e30f, yhi = -1e30f, ulo = 1e30f,
+	      uhi = -1e30f, vlo = 1e30f, vhi = -1e30f;
+	for (int i = 0; i < 4; ++i) {
+		uint32_t v = data + 28u * (uint32_t)i;
+		float x = u2f(rd32(v)), y = u2f(rd32(v + 4)),
+		      u = u2f(rd32(v + 20)), w = u2f(rd32(v + 24));
+		xlo = x < xlo ? x : xlo, xhi = x > xhi ? x : xhi,
+		ylo = y < ylo ? y : ylo, yhi = y > yhi ? y : yhi;
+		ulo = u < ulo ? u : ulo, uhi = u > uhi ? u : uhi,
+		vlo = w < vlo ? w : vlo, vhi = w > vhi ? w : vhi;
+	}
+	if (!(xhi > xlo) || !(yhi > ylo) || !(uhi > ulo) || !(vhi > vlo))
+		return;
+	g_fu_comp[0] = xlo / (float)bb->width,
+	g_fu_comp[1] = ylo / (float)bb->height,
+	g_fu_comp[2] = xhi / (float)bb->width,
+	g_fu_comp[3] = yhi / (float)bb->height, g_fu_comp[4] = ulo,
+	g_fu_comp[5] = vlo, g_fu_comp[6] = uhi, g_fu_comp[7] = vhi;
+	g_fu_comp_known = 1;
+}
+/* (12-11h) the game's quad of the menus' target onto the back buffer, moved into g_fu_box (fractions of the back buffer):
+ * each corner's x, y taken from the back buffer's whole to the box, the texture's u v as they are. No box: as it is */
+static uint32_t fullui_box_quad(uint32_t data)
+{
+	Obj *bb = obj(g_dev.backbuffer);
+	if (!g_fu_box_on || !bb || !bb->width || !bb->height)
+		return data;
+	static uint32_t buf;
+	if (!buf)
+		buf = gheap_alloc(4 * 28, 1);
+	memcpy(GUEST_PTR(buf), GUEST_PTR(data), 4 * 28);
+	float W = (float)bb->width, H = (float)bb->height;
+	for (int i = 0; i < 4; ++i) {
+		uint32_t v = buf + 28u * (uint32_t)i;
+		float x = u2f(rd32(v)), y = u2f(rd32(v + 4));
+		wr32(v, f2u(g_fu_box[0] * W + (g_fu_box[2] - g_fu_box[0]) * x));
+		wr32(v + 4,
+		     f2u(g_fu_box[1] * H + (g_fu_box[3] - g_fu_box[1]) * y));
+	}
+	return buf;
+}
+int d3d8_fullui_composite(float out[8])
+{
+	if (!g_fu_comp_known)
+		return 0;
+	memcpy(out, g_fu_comp, sizeof g_fu_comp);
+	return 1;
+}
+
+static void fullui_note_quad(uint32_t data, const Obj *t)
+{
+	if (!g_fullui_menu || g_fuq_n[g_fuq_cur] >= FU_NQUADS)
+		return;
+	Obj *rt = obj(g_dev.rt);
+	if (!rt || rt->container != g_fullui_menu)
+		return;
+	float xlo = 1e30f, xhi = -1e30f, ylo = 1e30f, yhi = -1e30f;
+	for (int i = 0; i < 4; ++i) {
+		float x = u2f(rd32(data + 28u * (uint32_t)i)),
+		      y = u2f(rd32(data + 28u * (uint32_t)i + 4));
+		xlo = x < xlo ? x : xlo, xhi = x > xhi ? x : xhi,
+		ylo = y < ylo ? y : ylo, yhi = y > yhi ? y : yhi;
+	}
+	if (!(xhi > xlo) || !(yhi > ylo) || xlo < -4096.0f || xhi > 8192.0f ||
+	    ylo < -4096.0f || yhi > 8192.0f)
+		return;
+	D3d8FuQuad *q = &g_fuq[g_fuq_cur][g_fuq_n[g_fuq_cur]++];
+	q->x0 = (int16_t)xlo, q->y0 = (int16_t)ylo, q->x1 = (int16_t)xhi,
+	q->y1 = (int16_t)yhi;
+	q->font = (uint8_t)(t && t->repl_entry &&
+					    ((const PackEntry *)t->repl_entry)
+						    ->nglyphs ?
+				    1 :
+				    0);
+	q->col = rd32(data + 16);
+	/* (fullui-model) FVF 0x144: x y z rhw, the colour at +16, u v at +20 */
+	float ulo = 1e30f, uhi = -1e30f, vlo = 1e30f, vhi = -1e30f;
+	for (int i = 0; i < 4; ++i) {
+		float u = u2f(rd32(data + 28u * (uint32_t)i + 20)),
+		      v = u2f(rd32(data + 28u * (uint32_t)i + 24));
+		ulo = u < ulo ? u : ulo, uhi = u > uhi ? u : uhi,
+		vlo = v < vlo ? v : vlo, vhi = v > vhi ? v : vhi;
+	}
+	q->u0 = ulo, q->v0 = vlo, q->u1 = uhi, q->v1 = vhi;
+	q->tw = (uint16_t)(t && t->kind == O_TEXTURE ? t->width : 0),
+	q->th = (uint16_t)(t && t->kind == O_TEXTURE ? t->height : 0);
+	q->tex = t && t->kind == O_TEXTURE ? t->guest : 0;
+}
+
+static void draw_packet_one(uint32_t prim, uint32_t count, uint32_t start,
+			    uint32_t indices, uint32_t index_size,
+			    uint32_t up_data, uint32_t up_stride, uint32_t n);
 static void draw_packet(uint32_t prim, uint32_t count, uint32_t start,
 			uint32_t indices, uint32_t index_size, uint32_t up_data,
 			uint32_t up_stride, uint32_t n)
 {
+	/* (toggles) the target's draw onto the back buffer once per part (d3d8_fullui_menu_clips) */
+	if (g_fullui_nclips && g_fullui_menu && g_fullui_keep &&
+	    g_dev.rt == g_dev.backbuffer && g_dev.cur.tex[0] == g_fullui_menu) {
+		if (!g_fu_comp_known)
+			return; /* (where the target lands not known yet: none of it, never the whole HUD) */
+		float keep[4];
+		int was_on = g_fullui_clip_on;
+		memcpy(keep, g_fullui_clip, sizeof keep);
+		g_fullui_clip_on = 1;
+		for (int i = 0; i < g_fullui_nclips; ++i) {
+			memcpy(g_fullui_clip, g_fullui_clips[i],
+			       sizeof g_fullui_clip);
+			draw_packet_one(prim, count, start, indices, index_size,
+					up_data, up_stride, n);
+		}
+		memcpy(g_fullui_clip, keep, sizeof keep);
+		g_fullui_clip_on = was_on;
+		return;
+	}
+	draw_packet_one(prim, count, start, indices, index_size, up_data,
+			up_stride, n);
+}
+static void draw_packet_one(uint32_t prim, uint32_t count, uint32_t start,
+			    uint32_t indices, uint32_t index_size,
+			    uint32_t up_data, uint32_t up_stride, uint32_t n)
+{
+	if (g_fullui_menu && !g_fullui_keep && g_dev.rt == g_dev.backbuffer &&
+	    g_dev.cur.tex[0] == g_fullui_menu) {
+		g_fullui_skipped++; /* the interface laid over the picture: not here (Full UI) */
+		return;
+	}
 	if (d3d8_probe_draws > 0 && !d3dw_on_worker())
 		--d3d8_probe_draws, probe_draw_log(prim, count);
 	g_count_draws++, g_count_verts += n;
@@ -10554,6 +10885,54 @@ static void draw_packet(uint32_t prim, uint32_t count, uint32_t start,
 	if (g_fade_scissor && d->vs.rhw &&
 	    !fade_scissor(d, prim, count, up_data, up_stride))
 		return;
+	if (g_fullui_menu && g_fullui_keep && g_fullui_clip_on &&
+	    g_fu_comp_known && g_dev.rt == g_dev.backbuffer &&
+	    g_dev.cur.tex[0] == g_fullui_menu) {
+		/* (r17j) the game's own window only: the target's part mapped through where the composite lands */
+		Obj *bb = obj(g_dev.backbuffer);
+		float du = g_fu_comp[6] - g_fu_comp[4],
+		      dv = g_fu_comp[7] - g_fu_comp[5];
+		if (bb && du > 0.0f && dv > 0.0f) {
+			float W = (float)bb->width, H = (float)bb->height;
+			float x0 = (g_fu_comp[0] +
+				    (g_fullui_clip[0] - g_fu_comp[4]) / du *
+					    (g_fu_comp[2] - g_fu_comp[0])) *
+				   W;
+			float y0 = (g_fu_comp[1] +
+				    (g_fullui_clip[1] - g_fu_comp[5]) / dv *
+					    (g_fu_comp[3] - g_fu_comp[1])) *
+				   H;
+			float x1 = (g_fu_comp[0] +
+				    (g_fullui_clip[2] - g_fu_comp[4]) / du *
+					    (g_fu_comp[2] - g_fu_comp[0])) *
+				   W;
+			float y1 = (g_fu_comp[1] +
+				    (g_fullui_clip[3] - g_fu_comp[5]) / dv *
+					    (g_fu_comp[3] - g_fu_comp[1])) *
+				   H;
+			int32_t c[4] = { (int32_t)(x0 < 0 ? 0 : x0),
+					 (int32_t)(y0 < 0 ? 0 : y0),
+					 (int32_t)(x1 > W ? W : x1),
+					 (int32_t)(y1 > H ? H : y1) };
+			if (d->scissor[2] >
+			    0) /* (and inside what fade_scissor kept) */
+			{
+				int32_t e[4] = { d->scissor[0], d->scissor[1],
+						 d->scissor[0] + d->scissor[2],
+						 d->scissor[1] +
+							 d->scissor[3] };
+				c[0] = c[0] > e[0] ? c[0] : e[0],
+				c[1] = c[1] > e[1] ? c[1] : e[1],
+				c[2] = c[2] < e[2] ? c[2] : e[2],
+				c[3] = c[3] < e[3] ? c[3] : e[3];
+			}
+			if (c[2] <= c[0] || c[3] <= c[1])
+				return;
+			d->scissor[0] = c[0], d->scissor[1] = c[1],
+			d->scissor[2] = c[2] - c[0],
+			d->scissor[3] = c[3] - c[1];
+		}
+	}
 	Obj *wt = g_fade_scissor ? wr_target() : NULL;
 	if (wt && wt->wr_known) {
 		int32_t r[4];

@@ -31,6 +31,7 @@
  * silence while its cursor walks.
  */
 #endif
+#include "../../../host/prefpath.h"
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <stdio.h>
@@ -150,6 +151,18 @@ static uint32_t g_pinned_bytes, g_pin_cap;
 /* The output's thread: blocks g_mix was busy for. */
 static uint32_t g_missed;
 #endif
+static SDL_AtomicInt
+	g_out_ticks; /* the output's callbacks so far: still, the output is stopped */
+static float g_gain = 1.0f; /* the app's (iPhone: 0 while it is away) */
+static int g_muted =
+	-1; /* the player's Mute (kept in sound.txt); -1 not read yet */
+static float g_hush =
+	1.0f; /* the front end's, for a while (iPhone: 0 under the login cover), never kept */
+
+static float out_gain(void)
+{
+	return dsound_muted() ? 0.0f : g_gain * g_hush;
+}
 
 static const uint8_t IID_IUnknown[16] = { 0,	0, 0, 0, 0, 0, 0, 0,
 					  0xC0, 0, 0, 0, 0, 0, 0, 0x46 };
@@ -428,6 +441,7 @@ static void SDLCALL audio_callback(void *user, SDL_AudioStream *stream,
 {
 	(void)user;
 	(void)total;
+	SDL_AddAtomicInt(&g_out_ticks, 1);
 	float chunk[2 * 512];
 	int frames = additional / (int)(2 * sizeof(float));
 	while (frames > 0) {
@@ -674,6 +688,7 @@ static int audio_open(void)
 		       SDL_GetError());
 		return 0;
 	}
+	SDL_SetAudioStreamGain(g_stream, out_gain());
 	SDL_ResumeAudioStreamDevice(g_stream);
 	return 1;
 }
@@ -1772,6 +1787,117 @@ void dsound_report(void)
 	       s.qi_missed, s.qi_last, s.fail_tag, s.fail_ch, s.fail_bits,
 	       s.fail_rate, s.fail_flags, prio[0], prio[1], prio[2], prio[3],
 	       prio[4], prio[5], prio[6], prio[7]);
+}
+
+/* The audio output paused or running again (iPhone: the app may be suspended while it is paused;
+ * lockstay_ios.m) */
+void dsound_pause_output(int pause)
+{
+	if (!g_stream)
+		return;
+	if (pause)
+		SDL_PauseAudioStreamDevice(g_stream);
+	else
+		SDL_ResumeAudioStreamDevice(g_stream);
+}
+
+/* The output's loudness, 0 (muted) to 1, the stream kept running (iPhone: muted while the app is away,
+ * ios_hinge.m, so the game keeps running in the background without being heard) */
+void dsound_set_gain(float gain)
+{
+	g_gain = gain;
+	if (g_stream)
+		SDL_SetAudioStreamGain(g_stream, out_gain());
+}
+
+/* The player's Mute: kept across launches in sound.txt in the app's data folder ("muted 1") */
+static void mute_path(char *out, size_t n)
+{
+	char *pref = SDL_GetPrefPath(XI_PREF_ORG, XI_PREF_APP);
+	SDL_snprintf(out, n, "%ssound.txt", pref ? pref : "");
+	SDL_free(pref);
+}
+
+int dsound_muted(void)
+{
+	if (g_muted < 0) {
+		char path[1024], line[64];
+		int m = 0;
+		mute_path(path, sizeof path);
+		FILE *f = fopen(path, "r");
+		if (f) {
+			while (fgets(line, sizeof line, f))
+				if (sscanf(line, "muted %d", &m) == 1)
+					break;
+			fclose(f);
+		}
+		g_muted = m != 0;
+	}
+	return g_muted;
+}
+
+void dsound_set_muted(int muted)
+{
+	g_muted = muted != 0;
+	char path[1024];
+	mute_path(path, sizeof path);
+	FILE *f = fopen(path, "w");
+	if (f)
+		fprintf(f, "muted %d\n", g_muted), fclose(f);
+	if (g_stream)
+		SDL_SetAudioStreamGain(g_stream, out_gain());
+	rt_log("[recomp] dsound: sound %s\n", g_muted ? "muted" : "on");
+}
+
+/* A hush on top of the gain and the Mute, 0 to 1, not kept (the login cover's: the lobby's music unheard until the
+ * area is loaded; Onzozo: "the login menu music plays so damn loud") */
+void dsound_set_hush(float level)
+{
+	g_hush = level < 0 ? 0.0f : level > 1 ? 1.0f : level;
+	if (g_stream)
+		SDL_SetAudioStreamGain(g_stream, out_gain());
+}
+
+float dsound_hush(void)
+{
+	return g_hush;
+}
+
+/* The output is open (the game has made its DirectSound) */
+int dsound_output_open(void)
+{
+	return g_stream != NULL;
+}
+
+/* The output's callbacks so far (they stop when the output does) */
+unsigned dsound_output_ticks(void)
+{
+	return (unsigned)SDL_GetAtomicInt(&g_out_ticks);
+}
+
+/* The output closed and opened again from scratch, whatever state it was in (the player's Sound reset,
+ * or the output found stopped) */
+int dsound_reset_output(void)
+{
+	if (g_stream) {
+		SDL_DestroyAudioStream(g_stream);
+		g_stream = NULL;
+	}
+	int ok = audio_open();
+	rt_log("[recomp] dsound: the audio output reset: %s\n",
+	       ok ? "open" : "failed");
+	return ok;
+}
+
+/* The output opened again (iPhone: after iOS reset its media services, the old audio queue is gone) */
+void dsound_reopen_output(void)
+{
+	if (!g_stream)
+		return;
+	SDL_DestroyAudioStream(g_stream);
+	g_stream = NULL;
+	audio_open(); /* (the gain: the app's, and the player's Mute) */
+	rt_log("[recomp] dsound: the audio output opened again\n");
 }
 
 void dsound_init(void)

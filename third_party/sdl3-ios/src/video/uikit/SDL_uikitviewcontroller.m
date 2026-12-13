@@ -492,6 +492,21 @@ static void SDLCALL SDL_HideHomeIndicatorHintChanged(void *userdata, const char 
     isOTPMode =
         (SDL_GetTextInputType(props) == SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_HIDDEN) ||
         (SDL_GetTextInputType(props) == SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_VISIBLE);
+    /* XoA: the properties can change while text input is on (the focus moved to a one-time code
+     * field and back): empty the field then too, as startTextInput does, so AutoFill offers the code */
+    if (isOTPMode && textFieldFocused) {
+        [self clearOTPPadding];
+    } else if (textFieldFocused) {
+        [self resetTextState]; /* and back to the padding that lets backspace through */
+    }
+}
+
+- (void)clearOTPPadding
+{
+    if (textField.text.length == 64 && [textField.text isEqualToString:[@"" stringByPaddingToLength:64 withString:@" " startingAtIndex:0]]) {
+        textField.text = @"";
+        committedText  = @"";
+    }
 }
 
 /* requests the SDL text field to become focused and accept text input.
@@ -510,10 +525,7 @@ static void SDLCALL SDL_HideHomeIndicatorHintChanged(void *userdata, const char 
     }
 
     if (isOTPMode) {
-        if (textField.text.length == 64 && [textField.text isEqualToString:[@"" stringByPaddingToLength:64 withString:@" " startingAtIndex:0]]) {
-            textField.text = @"";
-            committedText  = @"";
-        }
+        [self clearOTPPadding];
     }
     return [textField becomeFirstResponder];
 }

@@ -225,7 +225,7 @@ else:
             GFX_LIBS.append('-lOGLCompiler')
 HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d8.c', 'runtime/portable/winapi/dsound.c',
                 'runtime/portable/winapi/input.c', 'runtime/portable/winapi/dinput.c', 'runtime/portable/winapi/ws2.c', 'host/host64.c',
-                'host/signin/lsb_login.c', 'host/ui/datui.c', 'host/ui/uidraw.c', 'host/modern.c', 'host/padmap.c', 'host/cexi.c', 'host/discord.c', 'host/frame.c', 'host/scene.c', 'host/ps2fix.c', 'host/texload.c', 'host/texcache.c', 'host/signin/signin.c', 'host/sewave.c', 'host/ui/ui_art.c', 'host/ui/vicons.c', 'host/signin/keychain.c', 'host/appdefaults.c',
+                'host/signin/lsb_login.c', 'host/ui/datui.c', 'host/ui/uidraw.c', 'host/modern.c', 'host/padmap.c', 'host/cexi.c', 'host/discord.c', 'host/frame.c', 'host/scene.c', 'host/ps2fix.c', 'host/texload.c', 'host/texcache.c', 'host/signin/signin.c', 'host/bandwin.c', 'host/sewave.c', 'host/ui/ui_art.c', 'host/ui/vicons.c', 'host/signin/keychain.c', 'host/appdefaults.c',
                 'runtime/portable/geometry/geometry_hooks.c',
                 'host/frametrace.c', 'host/pace.c',
                 'host/kzpose.c', 'host/kzpose_core.c', 'host/kzpose_fast.c',
@@ -236,6 +236,21 @@ HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d
 ADDON_SOURCES = sorted('host/addons/' + f for f in os.listdir(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'host', 'addons'))
                        if f.endswith('.c') or f.endswith('.cpp')) + ['generated/addons_lua.c']
 ADDON_LIBS = ('luajit', 'imgui', 'luasocket', 'lfs', 'sqlite')
+def bundle_jobskins(crystal):
+    """Per-job pad skins (xi.panel.set_skin) as crystal/<JOB>/, from the folder XOA_JOBSKINS names
+    (one folder per three-letter job). Unset: the crystal look only."""
+    src = os.environ.get('XOA_JOBSKINS')
+    if not src or not os.path.isdir(src):
+        return
+    n = 0
+    for job in sorted(os.listdir(src)):
+        d = os.path.join(src, job)
+        if len(job) == 3 and job.isupper() and os.path.isdir(d):
+            shutil.copytree(d, os.path.join(crystal, job), ignore=shutil.ignore_patterns('*.md', '_*'))
+            n += 1
+    print('jobskins: %d jobs from %s' % (n, src))
+
+
 # The PlayOnline sign-in is not in this repository. XI_POL names a folder
 # whose xi-build.json lists the C sources to compile (one implements
 # host/signin/signin_pol.h) and the Rust crate to link. The sign-in screen
@@ -814,6 +829,10 @@ def app(game, a):
     shutil.copy(os.path.join(ROOT, 'platforms', 'macos', 'icon.icns'), res)
     shutil.copy(os.path.join(ROOT, 'build', 'runtime.json'), res)  # the launcher's rebuild check
     shutil.copytree(os.path.join(ROOT, 'assets', 'textures'), os.path.join(res, 'textures'))  # bundled hi-res packs
+    # the bands' art (gui.cpp's xi_gui_art: the bands' window, host/bandwin.c), as on iOS
+    shutil.copytree(os.path.join(ROOT, 'assets', 'crystal'), os.path.join(res, 'crystal'),
+                    ignore=shutil.ignore_patterns('*.md'))
+    bundle_jobskins(os.path.join(res, 'crystal'))
     keys = {'FFXIGameFolder': game}
     if a.server:
         keys['FFXIServer'] = a.server

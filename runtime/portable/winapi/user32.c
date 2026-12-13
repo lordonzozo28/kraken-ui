@@ -201,10 +201,41 @@ static void view_unmap(const Wnd *w, float *x, float *y)
 	*y = g_view_y + (*y + 0.5f) * g_view_h / (float)w->h;
 }
 
+/* (12-11h) Full UI's box (user32_set_ui_box): the interface drawn into it, the 3D world full-bleed */
+static float g_ui_box[4];
+static int g_ui_box_on;
+void user32_set_ui_box(const float *r)
+{
+	g_ui_box_on = r != NULL && r[2] > r[0] && r[3] > r[1];
+	if (g_ui_box_on)
+		memcpy(g_ui_box, r, sizeof g_ui_box);
+}
+
 /* The client point (*x, *y) made the one to give the game: unsqueezed across in a wider window, down
  * in a taller one, over the interface; as it is over the world. */
 static void ui_unsqueeze(const Wnd *w, int *x, int *y)
 {
+	if (g_ui_box_on) {
+		/* (12-11h) over the interface (where d3d8 drew it, through the box): the point the game drew there */
+		if (!g_mouse_held)
+			g_mouse_raw =
+				!(user32_ui_hit &&
+				  user32_ui_hit(
+					  ((float)*x + 0.5f) / (float)w->w,
+					  ((float)*y + 0.5f) / (float)w->h));
+		if (!g_mouse_raw) {
+			float gx = ((float)*x / (float)w->w - g_ui_box[0]) /
+				   (g_ui_box[2] - g_ui_box[0]) * (float)w->w;
+			float gy = ((float)*y / (float)w->h - g_ui_box[1]) /
+				   (g_ui_box[3] - g_ui_box[1]) * (float)w->h;
+			*x = gx<0 ? 0 : gx>(float)(w->w - 1) ? w->w - 1 :
+							       (int)(gx + 0.5f);
+			*y = gy<0 ? 0 : gy>(float)(w->h - 1) ? w->h - 1 :
+							       (int)(gy + 0.5f);
+		}
+		mouse_give(w, *x, *y);
+		return;
+	}
 	float s = ui_squeeze(w), t = ui_squeeze_y(w);
 	if (s >= 1.0f && t >= 1.0f) {
 		g_mouse_raw = 1;
@@ -236,6 +267,19 @@ static void ui_unsqueeze(const Wnd *w, int *x, int *y)
  */
 static void ui_squeeze_point(const Wnd *w, int *x, int *y)
 {
+	if (g_ui_box_on) {
+		*x = (int)((g_ui_box[0] + (g_ui_box[2] - g_ui_box[0]) *
+						  (float)*x / (float)w->w) *
+				   (float)w->w +
+			   0.5f);
+		*y = (int)((g_ui_box[1] + (g_ui_box[3] - g_ui_box[1]) *
+						  (float)*y / (float)w->h) *
+				   (float)w->h +
+			   0.5f);
+		if (!g_mouse_held)
+			g_mouse_raw = 0;
+		return;
+	}
 	float s = ui_squeeze(w), t = ui_squeeze_y(w);
 	if (s >= 1.0f && t >= 1.0f)
 		return;
@@ -830,6 +874,8 @@ int (*user32_game_event_hook)(const void *sdl_event);
 void (*user32_background_hook)(void);
 void (*user32_pump_hook)(void);
 int (*user32_overlay_pointer)(void);
+void (*user32_side_pump)(void);
+int (*user32_side_event)(void *sdl_event);
 void (*user32_quit_hook)(void);
 void (*user32_destroy_hook)(void *sdl_window);
 
@@ -982,8 +1028,12 @@ static void pump(int force)
 		user32_pump_hook();
 	if (user32_overlay_pointer)
 		cursor_overlay(user32_overlay_pointer());
+	if (user32_side_pump)
+		user32_side_pump();
 	SDL_Event e;
 	while (SDL_PollEvent(&e)) {
+		if (user32_side_event && user32_side_event(&e))
+			continue; /* a window of the host's own beside the game's (host/bandwin.c) */
 		/* SDL handles Android's pause on this thread and returns once to have these handled before it
          * blocks: the last moment to save before the app may be ended */
 		if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND &&
@@ -1505,7 +1555,12 @@ static int show_window(Wnd *w, int show)
 {
 	int was = w->visible;
 	if (show && !was) {
-		if (w->sdl) {
+		static int test_hidden =
+			-1; /* FFXI_TEST_HIDDEN=1: the Mac's offline tests run with no window on screen */
+		if (test_hidden < 0)
+			test_hidden = getenv("FFXI_TEST_HIDDEN") &&
+				      getenv("FFXI_TEST_HIDDEN")[0] == '1';
+		if (w->sdl && !test_hidden) {
 			SDL_ShowWindow(w->sdl);
 			SDL_RaiseWindow(w->sdl);
 			/* behind another app: no focus event until clicked */

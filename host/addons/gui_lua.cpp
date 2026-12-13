@@ -983,6 +983,11 @@ int push_font(lua_State *L, ImFont *f)
 	return 1;
 }
 
+extern "C" int xi_gui_lua_push_font(lua_State *L, void *font)
+{
+	return push_font(L, (ImFont *)font);
+}
+
 int hand_AddFontFromFileTTF(lua_State *L)
 {
 	ImFontAtlas *a = unlocked_atlas();

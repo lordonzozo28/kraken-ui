@@ -661,6 +661,87 @@ print = function(...)
     end
 end
 
+-------------------------------------------------------------------------------- panel
+
+-- The touch panel (iOS portrait): a band between the game and the touch pad, with a tab per page.
+--   xi.panel.page(name, fn[, order]): adds a tab; fn(w, h) draws the page with imgui, inside a
+--       window the band already made (no Begin/End), w x h its room in panel units.
+--   xi.panel.remove(name), xi.panel.current(), xi.panel.select(name)
+--   xi.panel.expand(on): the band over the game as well, down to the pad (a full view)
+--   xi.panel.utility(list): the pad's utility row (portrait), up to four { label, cd, lit, warn };
+--       xi.panel.utility_events() -> { { slot, kind = 'tap' | 'hold' }, { slot = 0, kind = 'mount' } } since the last call
+--   xi.panel.trusts([on]): the Trusts view (the pad's Trusts button): the band is the page named
+--       'Trusts' alone while it is on, the other pages (a job's) while off; returns whether it is on
+-- Elsewhere (no panel) a page is kept and never drawn.
+do
+    local panel = xi.panel
+    local pages = {}
+    local function on_panel(e)
+        local fn = pages[e.data]
+        if fn then fn(e.x, e.y) end
+    end
+    function panel.page(name, fn, order)
+        assert(type(name) == 'string' and type(fn) == 'function', 'xi.panel.page(name, fn[, order])')
+        if not panel.native_page(name, order or 100, true) then
+            return false
+        end
+        if next(pages) == nil then events.on('panel', on_panel, on_panel) end
+        pages[name] = fn
+        return true
+    end
+    function panel.remove(name)
+        if not pages[name] then return false end
+        pages[name] = nil
+        panel.native_page(name, 0, false)
+        if next(pages) == nil then events.off('panel', on_panel) end
+        return true
+    end
+    -- xi.panel.readout(fn): fn(w, h) draws the readout box (portrait: between the pad's discs, display
+    -- only) every frame, inside a window the app already made, like a page; nil takes it away.
+    -- Returns whether the app has the box.
+    local readout_fn = nil
+    local function on_readout(e)
+        if readout_fn then readout_fn(e.x, e.y) end
+    end
+    function panel.readout(fn)
+        if fn == nil then
+            if readout_fn then events.off('readout', on_readout) end
+            readout_fn = nil
+            if panel.native_readout then panel.native_readout(false) end
+            return true
+        end
+        assert(type(fn) == 'function', 'xi.panel.readout(fn)')
+        if not panel.native_readout then return false end
+        if readout_fn == nil then events.on('readout', on_readout, on_readout) end
+        readout_fn = fn
+        return panel.native_readout(true)
+    end
+    -- xi.panel.strip(fn, h) / xi.panel.toast(fn, h): fn(w, h) draws a strip h points tall across the
+    -- band's top, above every page (the page is that much shorter), or one over the band's foot, above the
+    -- page (a toast); fn nil takes it away. One of each, the last addon to ask has it. Full UI uses them.
+    local slot_fn = {}
+    local function on_slot(e)
+        local fn = slot_fn[e.data]
+        if fn then fn(e.x, e.y) end
+    end
+    local function slot(kind, fn, h)
+        if not panel.native_slot then return false end
+        if fn == nil then
+            slot_fn[kind] = nil
+            panel.native_slot(kind, 0)
+            if next(slot_fn) == nil then events.off('slot', on_slot) end
+            return true
+        end
+        assert(type(fn) == 'function', 'xi.panel.' .. kind .. '(fn, h)')
+        if next(slot_fn) == nil then events.on('slot', on_slot, on_slot) end
+        slot_fn[kind] = fn
+        return panel.native_slot(kind, math.floor(h or 0))
+    end
+    function panel.strip(fn, h) return slot('strip', fn, h) end
+    function panel.toast(fn, h) return slot('toast', fn, h) end
+end
+
+-------------------------------------------------------------------------------- hooks
 -------------------------------------------------------------------------- hooks
 
 local hooks = {}

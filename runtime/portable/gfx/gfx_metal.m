@@ -203,6 +203,20 @@ static struct {
 	pthread_mutex_t lock;
 } g_wall = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static id<MTLRenderPipelineState> g_wall_pipe;
+#if TARGET_OS_IPHONE
+/* The portrait pad's pictures (gfx_set_art, GFX_TOUCH_ART): the pixels, premultiplied, until their
+ * textures (mipmapped: drawn at their size or smaller) are made on the present's thread */
+static struct {
+	uint8_t *rgba;
+	int w, h;
+	id<MTLTexture> tex;
+} g_art[GFX_ART_COUNT];
+static pthread_mutex_t g_art_lock = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLRenderPipelineState> g_sprite_pipe;
+static id<MTLRenderPipelineState>
+	g_panel_pipe; /* the see-through panel (landscape's fans): panel_fs */
+static id<MTLSamplerState> g_art_samp;
+#endif
 
 /* Whether a depth format carries stencil. iOS has no 24-bit depth. */
 static int format_has_stencil(MTLPixelFormat df)
@@ -382,6 +396,30 @@ static uint32_t g_clear_stencil;
 static id<MTLBuffer> g_dummy;
 static id<MTLRenderPipelineState> g_present_pipe, g_present_cas_pipe,
 	g_overlay_pipe;
+static id<MTLRenderPipelineState>
+	g_crop_pipe; /* Full UI's crop over the band (crop_fs) */
+/* Full UI (gfx_set_band_crops): parts of the game's menu target over the band - the phone's, the Mac's
+ * bands' window: each a quad (where, in the surface's pixels; its u, v, du, dv). Keyed: only the
+ * lettering (light) kept, the window's dark fill let through to the band's tile under it; else as
+ * drawn, opaque. Set on the game's thread before its present; n 0 none. */
+enum { CROP_MAX = 48 };
+static struct {
+	GfxTex *tex;
+	float q[CROP_MAX][8];
+	int n, keyed;
+	int bw, bh; /* (macOS) the bands' window's size, when there is no panel to give it */
+} g_crop;
+
+void gfx_set_band_crops(GfxTex *tex, const float *quads, int n, int keyed,
+			int bw, int bh)
+{
+	n = !tex || n < 0 ? 0 : n > CROP_MAX ? CROP_MAX : n;
+	if (n)
+		memcpy(g_crop.q, quads, sizeof(float) * 8 * (size_t)n);
+	g_crop.keyed = keyed, g_crop.bw = bw, g_crop.bh = bh;
+	g_crop.tex = n ? tex : NULL, g_crop.n = n;
+}
+
 /*
  * The frame-rate overlay (g_fxs.fps): presents counted over half-second
  * windows.
@@ -3053,7 +3091,7 @@ static const char CLEAR_MSL[] =
 	 * the quad and the shadow the rest. Every edge is smoothed over 1.5
 	 * pixels.
 	 */
-	"struct TU { float4 rect; float4 cell; uint kind, sym, pressed; float alpha; };\n"
+	"struct TU { float4 rect; float4 cell; uint kind, sym, pressed; float alpha; float4 th[4]; };\n"
 	"struct TO { float4 pos [[position]]; };\n"
 	"vertex TO touch_vs(uint vid [[vertex_id]], constant TU& u [[buffer(0)]], constant float2& size [[buffer(1)]]) {\n"
 	"  float2 c = u.rect.xy + float2((vid & 1) ? u.rect.z : 0.0, (vid & 2) ? u.rect.w : 0.0);\n"
@@ -3068,21 +3106,148 @@ static const char CLEAR_MSL[] =
 	"  p.x -= clamp(p.x, -2.0 * r, 0.0); return -length(p) * sign(p.y);\n"
 	"}\n"
 	"static float body_sd(uint kind, float2 d, float2 hf, float r) {\n" /* pixels from the body's edge */
-	"  if (kind == 2u) { float2 q = abs(d) - float2(max(hf.x * 0.86 - r, 0.0), 0.0); return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }\n"
+	"  if (kind == 2u || kind == 5u) { float2 q = abs(d) - float2(max(hf.x * 0.86 - r, 0.0), 0.0); return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }\n"
 	"  return length(d) - r;\n"
+	"}\n"
+	/* Full UI's iOS pad (gfx_set_touch_ios; round 6): dark mode's system greys and tints, as Apple would draw a
+     * game controller overlay - capsules, a four-segment D-pad with chevrons, translucent thumb pads, round
+     * face buttons tinted in the system colours. pressed carries bits (gfx.h GFX_PRESS_*). Every edge is
+     * smoothed over about a pixel; straight alpha, composited front to back with over() */
+	"static float rrect(float2 d, float2 b, float r) { float2 q = abs(d) - b + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }\n"
+	"static void over(thread float3& c, thread float& a, float3 col, float al) {\n"
+	"  float oa = al + a * (1.0 - al); if (oa > 0.0) c = (col * al + c * a * (1.0 - al)) / oa; a = oa;\n"
+	"}\n"
+	"static float ios_label(float2 d, float lw, float4 cell, texture2d<float> labels, sampler s) {\n"
+	"  float lh = lw * 0.375; float2 uv = (d + float2(lw, lh) * 0.5) / float2(lw, lh);\n"
+	"  return (all(uv >= 0.0) && all(uv <= 1.0)) ? labels.sample(s, cell.xy + uv * cell.zw).r : 0.0;\n"
+	"}\n"
+	"static float4 ios_ctl(constant TU& u, float2 d, float2 hf, texture2d<float> labels, sampler s) {\n"
+	"  const float3 BLUE = float3(0.039, 0.518, 1.0), GRAY5 = float3(0.173, 0.173, 0.18);\n"
+	"  bool fing = (u.pressed & 2u) != 0u, lit = (u.pressed & 1u) != 0u;\n"
+	"  float3 c = float3(0.0); float a = 0.0;\n"
+	/* a capsule (the utility row): systemGray5, a hairline lighter at its top; pressed lighter and in a little;
+     * latched (Run, Ctrl...) the tinted style - blue at a third, its label blue */
+	"  if (u.kind == 2u) {\n"
+	"    float2 b = hf * 0.86 * (fing ? float2(0.965, 0.94) : float2(1.0));\n"
+	"    float sd = rrect(d, b, b.y), body = 1.0 - smoothstep(-0.75, 0.75, sd);\n"
+	"    float3 f = GRAY5, ink = float3(1.0);\n"
+	"    if (lit) { f = mix(GRAY5, BLUE, 0.34); ink = float3(0.45, 0.72, 1.0); }\n"
+	"    if (fing) f = lit ? mix(GRAY5, BLUE, 0.6) : float3(0.30, 0.30, 0.315);\n"
+	"    if (fing && lit) ink = float3(1.0);\n"
+	"    over(c, a, float3(0.0), (1.0 - smoothstep(0.0, b.y * 0.6, rrect(d - float2(0.0, b.y * 0.12), b, b.y))) * 0.4);\n"
+	"    over(c, a, f, body);\n"
+	"    over(c, a, float3(1.0), body * (1.0 - smoothstep(0.0, 1.2, abs(sd + 0.8))) * (d.y < 0.0 ? 0.16 : 0.05));\n"
+	"    if (u.cell.z > 0.0) over(c, a, ink, ios_label(d, min(b.y * 1.22 / 0.375, b.x * 1.6), u.cell, labels, s) * body);\n"
+	"    return float4(c, a * u.alpha);\n"
+	"  }\n"
+	"  float R = min(hf.x, hf.y) * 0.86; float2 p = d / R; float aa = 1.0 / R, rl = length(p);\n"
+	/* the D-pad: one round control, four segments split by thin dark gaps around a hub; the one held lighter */
+	"  if (u.kind == 3u && u.sym == 13u) {\n"
+	"    float disc = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rl);\n"
+	"    over(c, a, float3(0.0), (1.0 - smoothstep(0.96, 1.22, length(p - float2(0.0, 0.05)))) * 0.5);\n"
+	"    over(c, a, float3(0.035, 0.035, 0.04), disc);\n"
+	"    uint q = -p.y > abs(p.x) ? 1u : p.y > abs(p.x) ? 2u : p.x < 0.0 ? 4u : 8u;\n"
+	"    float gap = min(abs(p.x - p.y), abs(p.x + p.y)) * 0.7071, gw = max(0.022, 1.2 * aa);\n"
+	"    float segk = smoothstep(gw - aa, gw + aa, gap) * smoothstep(0.37 - aa, 0.37 + aa, rl) * disc;\n"
+	"    bool down = (u.pressed & q) != 0u;\n"
+	"    float3 sf = mix(float3(0.20, 0.20, 0.21), float3(0.155, 0.155, 0.163), saturate(rl));\n"
+	"    if (down) sf = mix(float3(0.52, 0.52, 0.55), float3(0.38, 0.38, 0.40), saturate(rl));\n"
+	"    over(c, a, sf, segk);\n"
+	"    float hub = 1.0 - smoothstep(0.32 - aa, 0.32 + aa, rl);\n"
+	"    over(c, a, mix(float3(0.13, 0.13, 0.137), float3(0.09, 0.09, 0.095), saturate(p.y * 2.0 + 0.5)), hub);\n"
+	"    over(c, a, float3(1.0), disc * (1.0 - smoothstep(0.0, 1.4 * aa, abs(rl - 1.0 + aa))) * (p.y < 0.0 ? 0.14 : 0.06));\n"
+	"    return float4(c, a * u.alpha);\n"
+	"  }\n"
+	"  if (u.kind == 3u && u.sym == 14u) return float4(0.0);\n" /* the face buttons stand alone: no disc */
+	/* a stick's base: a soft translucent thumb pad, a ring, a dot where it rests (the knob's travel from it) */
+	"  if (u.kind == 3u) {\n"
+	"    float disc = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rl);\n"
+	"    over(c, a, float3(1.0), disc * (fing ? 0.11 : 0.065));\n"
+	"    over(c, a, float3(1.0), (1.0 - smoothstep(0.0, 1.6 * aa, abs(rl - 1.0 + 1.0 * aa))) * (fing ? 0.42 : 0.24));\n"
+	"    over(c, a, float3(1.0), (1.0 - smoothstep(0.07 - aa, 0.07 + aa, rl)) * 0.3);\n"
+	"    return float4(c, a * u.alpha);\n"
+	"  }\n"
+	/* a knob: a white thumb cap with a soft shadow, a little smaller pressed */
+	"  if (u.kind == 4u) {\n"
+	"    float k = fing ? 0.95 : 1.0; float rk = rl / k;\n"
+	"    over(c, a, float3(0.0), (1.0 - smoothstep(0.8, 1.25, length(p - float2(0.0, 0.1)) / k)) * 0.45);\n"
+	"    float body = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rk);\n"
+	"    over(c, a, mix(float3(0.97, 0.97, 0.98), float3(0.80, 0.80, 0.83), saturate(p.y * 0.5 + 0.5)), body);\n"
+	"    over(c, a, float3(0.0), body * (1.0 - smoothstep(0.0, 1.4 * aa, abs(rk - 1.0 + aa))) * 0.12);\n"
+	"    return float4(c, a * u.alpha);\n"
+	"  }\n"
+	/* the D-pad's chevrons (SF's chevron.up...): a stroke with round ends, white, whole when held */
+	"  if (u.kind == 5u && u.sym >= 5u && u.sym <= 8u) {\n"
+	"    float2 q = u.sym == 5u ? float2(-p.y, p.x) : u.sym == 6u ? float2(p.y, -p.x) : u.sym == 7u ? float2(-p.x, p.y) : p;\n"
+	"    float g = min(seg(q, float2(-0.18, -0.4), float2(0.2, 0.0)), seg(q, float2(0.2, 0.0), float2(-0.18, 0.4))) - 0.085;\n"
+	"    return float4(float3(1.0), (1.0 - smoothstep(-aa, aa, g)) * (fing ? 1.0 : 0.82) * u.alpha);\n"
+	"  }\n"
+	/* a face button: round, systemGray5 tinted by its colour (north orange, south red, west green, east blue:
+     * today's gems), a tinted hairline, its glyph in the colour; held, filled with it, the glyph white */
+	"  if (u.kind == 5u) {\n"
+	"    uint slot = (u.pressed >> 4) & 7u;\n"
+	"    float3 t = slot == 1u ? float3(1.0, 0.624, 0.039) : slot == 2u ? float3(1.0, 0.271, 0.227) : slot == 3u ? float3(0.188, 0.82, 0.345) : BLUE;\n"
+	"    float k = fing ? 0.93 : 1.0; float rk = rl / k; float2 pk = p / k;\n"
+	"    over(c, a, float3(0.0), (1.0 - smoothstep(0.85, 1.3, length(p - float2(0.0, 0.08)) / k)) * 0.45);\n"
+	"    float body = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rk);\n"
+	"    over(c, a, fing ? mix(GRAY5, t, 0.78) : mix(GRAY5, t, 0.16), body);\n"
+	"    over(c, a, mix(t, float3(1.0), 0.2), body * (1.0 - smoothstep(0.0, 1.5 * aa, abs(rk - 1.0 + 1.2 * aa))) * (fing ? 0.0 : 0.55));\n"
+	"    float g = 1e9, w = 0.08;\n"
+	"    if (u.sym == 16u) g = min(seg(pk, float2(-0.34, 0.02), float2(-0.1, 0.26)), seg(pk, float2(-0.1, 0.26), float2(0.36, -0.26))) - w;\n"
+	"    else if (u.sym == 17u) g = min(seg(pk, float2(-0.27, -0.27), float2(0.27, 0.27)), seg(pk, float2(-0.27, 0.27), float2(0.27, -0.27))) - w;\n"
+	"    else if (u.sym == 18u) { float2 m = float2(pk.x, abs(pk.y)); g = min(seg(m, float2(-0.32, 0.0), float2(0.32, 0.0)), seg(m, float2(-0.32, 0.24), float2(0.32, 0.24))) - 0.065; }\n"
+	"    else if (u.sym == 19u) { float2 m = abs(pk); g = min(abs(length(pk) - 0.27) - 0.06, min(min(seg(m, float2(0.0, 0.33), float2(0.0, 0.48)), seg(m, float2(0.33, 0.0), float2(0.48, 0.0))) - 0.06, length(pk) - 0.07)); }\n"
+	"    float ink = g < 1e8 ? 1.0 - smoothstep(-aa, aa, g) : (u.cell.z > 0.0 ? ios_label(d / k, R * 1.6, u.cell, labels, s) : 0.0);\n"
+	"    over(c, a, fing ? float3(1.0) : mix(t, float3(1.0), 0.12), ink * body);\n"
+	"    return float4(c, a * u.alpha);\n"
+	"  }\n"
+	"  return float4(-1.0);\n" /* not one of the pad's: the shared look below */
 	"}\n"
 	"fragment float4 touch_fs(TO in [[stage_in]], constant TU& u [[buffer(0)]], texture2d<float> labels [[texture(0)]],\n"
 	"                         sampler s [[sampler(0)]]) {\n"
 	"  float2 hf = u.rect.zw * 0.5, c = u.rect.xy + hf, d = in.pos.xy - c;\n"
+	/* 6: a label alone over the quad, white with a dark outline about 3 pixels wide (read at a glance
+     * on the pad's pictures); 7: a soft round light (a D-pad direction pressed) */
+	"  if (u.kind == 6u) {\n"
+	"    float2 lo = u.cell.xy, hi = u.cell.xy + u.cell.zw, px = u.cell.zw / u.rect.zw;\n"
+	"    float2 cu = lo + (in.pos.xy - u.rect.xy) / u.rect.zw * u.cell.zw;\n"
+	"    float fill = labels.sample(s, clamp(cu, lo, hi)).r, edge = fill;\n"
+	"    for (int k = 0; k < 12; k++) {\n"
+	"      float2 o = float2(cos(float(k) * 0.5236), sin(float(k) * 0.5236)) * px;\n"
+	"      edge = max(edge, max(labels.sample(s, clamp(cu + o * 3.0, lo, hi)).r, labels.sample(s, clamp(cu + o * 1.5, lo, hi)).r));\n"
+	"    }\n"
+	"    return float4(mix(float3(0.02, 0.03, 0.08), float3(1.0), fill), max(fill, saturate(edge * 1.5) * 0.9) * u.alpha);\n"
+	"  }\n"
+	"  if (u.kind == 7u) { float k = saturate(1.0 - length(d) / hf.x); return float4(0.62, 0.88, 1.0, k * k * 0.9 * u.alpha); }\n"
+	/* 8: a flat bar, its ends rounded (a hold's fill): gold, brighter once armed; sym 1 a pale mark */
+	"  if (u.kind == 8u) { float2 q = abs(d) - hf + min(hf.x, hf.y); float sd = length(max(q, 0.0)) - min(hf.x, hf.y);\n"
+	"    float a = 1.0 - smoothstep(-0.75, 0.75, sd);\n"
+	"    float3 c = u.sym == 1u ? float3(1.0, 0.95, 0.82) : u.pressed != 0u ? float3(1.0, 0.82, 0.32) : float3(0.78, 0.62, 0.30);\n"
+	"    if (u.th[0].w > 1.5) c = u.sym == 1u ? float3(1.0) : u.pressed != 0u ? float3(0.39, 0.82, 1.0) : float3(0.039, 0.518, 1.0);\n"
+	"    return float4(c, a * (u.sym == 1u ? 0.8 : 0.95) * u.alpha); }\n"
+	/* 9 (hot-strip): Full UI's dark glass panel (xi_ui_theme dark's glass_strong over the strip's black), the theme's
+     * accent (#0a84ff) a hairline along its top: flat, no sheen (the r17f2 rule) */
+	"  if (u.kind == 9u) { float top = d.y + hf.y;\n"
+	"    if (top < 2.0) return float4(float3(0.039, 0.518, 1.0) * 0.9, 0.9) * u.alpha;\n"
+	"    return float4(float3(0.086, 0.086, 0.102) * 0.94, 0.94) * u.alpha; }\n"
+	/* 10 (hot-art): a stroked outline (GFX_TOUCH_STROKE), its centre line a capsule hf less the ring's half and a pixel
+     * (touch_quad's margin), sym its width in hundredths of a pixel; white (alpha: FU_STRIP_STROKE_ALPHA), the accent
+     * #0a84ff whole pressed; its edges smoothed over a pixel */
+	"  if (u.kind == 10u) { float w = max(float(u.sym) * 0.01, 0.5); float2 b = max(hf - w * 0.5 - 1.0, float2(0.5));\n"
+	"    float sd = abs(rrect(d, b, min(b.x, b.y))) - w * 0.5, k = 1.0 - smoothstep(-0.6, 0.6, sd);\n"
+	"    if (u.pressed != 0u) return float4(float3(0.039, 0.518, 1.0), k * u.alpha);\n"
+	"    return float4(float3(1.0), k * u.alpha); }\n"
+	"  if (u.th[0].w > 1.5 && u.kind >= 2u && u.kind <= 5u) { float4 o = ios_ctl(u, d, hf, labels, s); if (o.x >= 0.0) return o; }\n"
 	"  float r = min(hf.x, hf.y) * 0.86, sd = body_sd(u.kind, d, hf, r);\n"
 	"  float body = 1.0 - smoothstep(-1.5, 0.0, sd);\n"
 	"  float shadow = (1.0 - smoothstep(0.0, r * 0.2, body_sd(u.kind, d - float2(0.0, r * 0.06), hf, r))) * 0.3;\n"
 	"  float rim = body * (1.0 - smoothstep(0.5, 2.0, abs(sd + 1.25)));\n"
 	"  float2 p = d / r; float aa = 1.5 / r;\n"
-	"  float ink = 0.0; float3 inkc = float3(1.0);\n"
+	"  float ink = 0.0, dimk = 0.0; float3 inkc = float3(1.0);\n"
 	"  if (u.kind == 0u) {\n"
 	"    float2 q = float2(p.x + 0.06, abs(p.y));\n"
 	"    ink = 1.0 - smoothstep(0.065 - aa, 0.065 + aa, seg(q, float2(-0.2, 0.0), float2(0.14, 0.34)));\n"
+	"  } else if (u.sym >= 13u) {\n" /* a disc: drawn below, no ink */
 	"  } else if (u.sym != 0u) {\n"
 	"    float g;\n"
 	"    if (u.sym == 1u) { g = min(seg(p, float2(-0.32, -0.32), float2(0.32, 0.32)), seg(p, float2(-0.32, 0.32), float2(0.32, -0.32))) - 0.075; inkc = float3(0.49, 0.70, 0.95); }\n"
@@ -3097,6 +3262,17 @@ static const char CLEAR_MSL[] =
 	"      float dots = min(length(p - float2(0.24, -0.07)), length(p - float2(0.33, 0.02))) - 0.045;\n"
 	"      g = max(body, -min(plus, dots));\n"
 	"    }\n"
+	"    else if (u.sym == 12u) {\n" /* signal bars, bottom aligned: pressed of them lit, coloured by how many */
+	"      float lit = 1e9, off = 1e9;\n"
+	"      for (uint k = 0u; k < 4u; k++) {\n"
+	"        float bh = 0.14 + 0.12 * float(k); float2 q = abs(p - float2(-0.54 + 0.36 * float(k), 0.55 - bh)) - float2(0.12, bh);\n"
+	"        float b = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.03;\n"
+	"        if (k < u.pressed) lit = min(lit, b); else off = min(off, b);\n"
+	"      }\n"
+	"      inkc = u.pressed >= 3u ? float3(0.45, 0.92, 0.55) : u.pressed == 2u ? float3(0.98, 0.8, 0.3) : float3(1.0, 0.42, 0.36);\n"
+	"      dimk = 1.0 - smoothstep(-aa, aa, off);\n"
+	"      g = lit;\n"
+	"    }\n"
 	"    else if (u.sym == 10u || u.sym == 11u) {\n" /* a padlock: body, shackle (open: lifted, to the right) */
 	"      float2 b = abs(p - float2(0.0, 0.14)) - float2(0.28, 0.2);\n"
 	"      float body = length(max(b, 0.0)) + min(max(b.x, b.y), 0.0) - 0.05;\n"
@@ -3110,19 +3286,80 @@ static const char CLEAR_MSL[] =
 	"    }\n"
 	"    ink = 1.0 - smoothstep(-aa, aa, g);\n"
 	"  } else if (u.cell.z > 0.0) {\n"
-	"    float lw = u.kind == 2u ? hf.x * 1.5 : r * 1.7, lh = lw * 0.375;\n" /* the atlas's cells are 8:3 */
+	"    float lw = (u.kind == 2u || u.kind == 5u) ? hf.x * 1.5 : r * 1.7, lh = lw * 0.375;\n" /* the atlas's cells are 8:3 */
 	"    float2 uv = (d + float2(lw, lh) * 0.5) / float2(lw, lh);\n"
 	"    if (all(uv >= 0.0) && all(uv <= 1.0)) ink = labels.sample(s, u.cell.xy + uv * u.cell.zw).r;\n"
 	"  }\n"
+	/* the look (Onzozo's Duo mockups): deep indigo bodies with a violet-grey rim, violet when pressed; the
+     * sticks' bases bare rings; the knobs pale lilac; a disc indigo with its quarters marked */
 	"  float top = saturate(p.y * 0.5 + 0.5);\n"
-	"  float3 glass = mix(float3(0.30, 0.30, 0.33), float3(0.11, 0.11, 0.13), top);\n"
-	"  float fill = 0.6;\n"
-	"  if (u.pressed != 0u) glass = mix(glass, float3(0.75), 0.45), fill = 0.8;\n"
-	"  if (u.kind == 3u) { glass = float3(0.1); fill = 0.22; rim *= 1.6; }\n" /* the stick's base: faint, a stronger rim */
-	"  if (u.kind == 4u) { glass = mix(float3(0.85), float3(0.6), top); fill = 0.85; }\n"
-	"  float3 col = mix(mix(glass, float3(1.0), rim * 0.35), inkc, ink);\n"
-	"  float a = max(body * mix(fill, 0.97, ink), shadow * (1.0 - body)) * u.alpha;\n"
+	"  float3 glass = mix(float3(0.135, 0.125, 0.31), float3(0.09, 0.082, 0.227), top);\n"
+	"  float3 rimc = float3(0.30, 0.29, 0.52); float rimk = 1.0, rima = 0.0;\n"
+	"  float fill = 0.92;\n"
+	"  inkc *= float3(0.925, 0.914, 1.0);\n"
+	"  if (u.pressed != 0u) { glass = mix(float3(0.24, 0.18, 0.50), float3(0.165, 0.122, 0.353), top); rimc = float3(0.706, 0.612, 1.0); fill = 0.97; }\n"
+	/* a job's skin (gfx_set_touch_theme; th[0].w 1): the plain buttons and pills in its colours, its
+     * accent pressed. Crystal sends none and keeps the look above */
+	"  if (u.th[0].w > 0.5 && u.kind <= 2u) {\n"
+	"    glass = mix(u.th[0].rgb, u.th[1].rgb, top); rimc = u.th[2].rgb;\n"
+	"    if (u.pressed != 0u) { glass = mix(glass, u.th[3].rgb, 0.3); rimc = u.th[3].rgb; }\n"
+	"  }\n"
+	/* Full UI's iOS look (gfx_set_touch_ios; th[0].w 2): system greys, white glyphs, the tint blue pressed, flat */
+	"  bool ios = u.th[0].w > 1.5;\n"
+	"  if (ios) { glass = float3(0.173, 0.173, 0.18); rimc = float3(0.26, 0.26, 0.27); rimk = 0.5; fill = 0.94; inkc = float3(1.0); shadow *= 0.25;\n"
+	"    if (u.pressed != 0u) { glass = float3(0.039, 0.518, 1.0); rimc = glass; fill = 1.0; } }\n"
+	"  if (u.kind == 3u) { glass = float3(0.0); fill = 0.0; rimc = ios ? float3(1.0) : float3(0.925, 0.914, 1.0); rima = ios ? 0.18 : 0.3; shadow = 0.0; }\n" /* the stick's base: a bare ring */
+	"  if (u.kind == 3u && u.sym >= 13u && ios) {\n" /* iOS: a plain dark disc, a hairline rim */
+	"    glass = float3(0.11, 0.11, 0.118); fill = 0.96; rimc = float3(0.22, 0.22, 0.23); rima = 0.0; rimk = 1.0;\n"
+	"  } else if (u.kind == 3u && u.sym >= 13u) {\n" /* a disc */
+	"    glass = float3(0.11, 0.098, 0.267); fill = 0.95; rimc = float3(0.29, 0.27, 0.50); rima = 0.0; shadow *= 1.0;\n"
+	"    if (u.sym == 14u && d.y > abs(d.x)) glass = float3(0.11, 0.29, 0.227);\n" /* Confirm's quarter (south) */
+	"    if (u.sym == 14u && d.x > abs(d.y)) glass = float3(0.29, 0.12, 0.157);\n" /* Cancel's (east) */
+	"    float diag = min(abs(p.x - p.y), abs(p.x + p.y)) * 0.7071;\n"
+	"    float lines = 1.0 - smoothstep(0.018 - aa, 0.018 + aa, diag);\n"
+	"    glass = mix(glass, float3(0.043, 0.039, 0.11), lines);\n"
+	"    float hub = 1.0 - smoothstep(0.22 - aa, 0.22 + aa, length(p));\n"
+	"    glass = mix(glass, float3(0.063, 0.055, 0.15), hub);\n"
+	"  }\n"
+	"  if (u.kind == 4u) { glass = mix(float3(0.85, 0.84, 0.93), float3(0.70, 0.69, 0.82), top); fill = 0.95; rimc = float3(1.0); rimk = 0.3; }\n"
+	"  if (u.kind == 4u && ios) { glass = float3(0.92, 0.92, 0.94); rimc = float3(1.0); rimk = 0.2; }\n"
+	"  if (u.kind == 4u && u.sym == 15u) { glass = mix(float3(0.30, 0.46, 0.86), float3(0.08, 0.15, 0.42), top); rimc = float3(0.86, 0.89, 0.96); rimk = 1.0; }\n"
+	"  if (u.kind == 5u) { glass = float3(0.706, 0.612, 1.0); fill = u.pressed != 0u ? 0.35 : 0.0; rimk = 0.0; shadow = 0.0;\n" /* ink alone; a glow pressed */
+	"    if (u.pressed != 0u) inkc = float3(1.0);\n"
+	"    if (ios) glass = float3(0.039, 0.518, 1.0); }\n"
+	"  if (u.sym == 12u) { fill = 0.0; rim = 0.0; shadow = 0.0; glass = float3(0.62); }\n" /* no body: bars only */
+	"  float3 col = mix(mix(glass, rimc, rim * rimk), inkc, ink);\n"
+	"  float a = max(max(body * mix(fill, 0.97, max(ink, dimk * 0.45)), rim * rima), shadow * (1.0 - body)) * u.alpha;\n"
 	"  return float4(body > 0.0 ? col : float3(0.0), a);\n"
+	"}\n"
+	/* the portrait pad's pictures (gfx_set_art): premultiplied, the uv rectangle of the picture over
+     * the rect, tint.rgb brightening (a press) up to the picture's alpha, tint.a fading */
+	"struct SU { float4 rect, uv, tint; };\n"
+	"struct SO { float4 pos [[position]]; float2 uv; };\n"
+	"vertex SO sprite_vs(uint vid [[vertex_id]], constant SU& u [[buffer(0)]], constant float2& size [[buffer(1)]]) {\n"
+	"  float2 f = float2((vid & 1) ? 1.0 : 0.0, (vid & 2) ? 1.0 : 0.0), c = u.rect.xy + f * u.rect.zw;\n"
+	"  SO o; o.pos = float4(c.x / size.x * 2.0 - 1.0, 1.0 - c.y / size.y * 2.0, 0, 1); o.uv = u.uv.xy + f * u.uv.zw; return o;\n"
+	"}\n"
+	"fragment float4 sprite_fs(SO in [[stage_in]], constant SU& u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+	"  float4 c = t.sample(s, in.uv);\n"
+	"  return float4(min(c.rgb * u.tint.rgb, float3(c.a)), c.a) * u.tint.a;\n"
+	"}\n"
+	/* Full UI's crops of the menu target over the band (gfx_set_band_crops): the game drew
+     * it over a clear target with SRCALPHA / INVSRCALPHA, so its colour is already as over black */
+	"fragment float4 crop_fs(SO in [[stage_in]], constant SU& u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+	"  float3 c = t.sample(s, in.uv).rgb;\n"
+	/* keyed (tint.a 1): the lettering by its lightness, its edge a narrow ramp - enlarged, it stays sharp */
+	"  float a = u.tint.a > 1.5 ? 1.0 : smoothstep(0.30, 0.46, max(c.r, max(c.g, c.b)));\n"
+	"  return float4(c * u.tint.rgb, a);\n"
+	"}\n"
+	/* the see-through panel (landscape's fans): ImGui drew it onto a clear target with SRCALPHA /
+     * INVSRCALPHA for colour and alpha alike, so a layer over nothing holds colour x a and a x a;
+     * the square root gives the coverage back, and the colour is already premultiplied */
+	/* (hot-flap) k: the whole layer's alpha (a game menu session's transition: Full UI fading; 1 at rest) */
+	"fragment float4 panel_fs(SO in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float& k [[buffer(0)]]) {\n"
+	"  float4 c = t.sample(s, in.uv);\n"
+	"  float a = sqrt(saturate(c.a));\n"
+	"  return float4(min(c.rgb, float3(a)), a) * saturate(k);\n"
 	"}\n"
 	/*
 	 * The wallpaper behind a present rectangle (gfx_set_wallpaper). It
@@ -3132,6 +3369,36 @@ static const char CLEAR_MSL[] =
 	"fragment float4 wallpaper_fs(PO in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],\n"
 	"                             constant float4& uv [[buffer(0)]]) {\n"
 	"  return float4(t.sample(s, uv.xy + in.uv * uv.zw).rgb * 0.7, 1.0);\n"
+	"}\n"
+	/* (visuals) Full UI's glass (gfx_set_glass): the picture at an eighth, blurred, under the panel's glass. glass_down:
+     * a 4x4 box from four bilinear taps (tx: the source's texel); glass_blur: a 9-tap Gaussian from 5 linear taps along
+     * dir (a texel times the step); glass_fs: a rounded rect (rect, r in drawable pixels: its anti-aliased edge) of the
+     * blurred picture (pic: where the picture is on the drawable), saturated and brightened (p.y, p.z), premultiplied */
+	"fragment float4 glass_down_fs(PO in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float2& tx [[buffer(0)]]) {\n"
+	"  float3 c = t.sample(s, in.uv + tx * float2(-1, -1)).rgb + t.sample(s, in.uv + tx * float2(1, -1)).rgb +\n"
+	"             t.sample(s, in.uv + tx * float2(-1, 1)).rgb + t.sample(s, in.uv + tx * float2(1, 1)).rgb;\n"
+	"  return float4(c * 0.25, 1.0);\n"
+	"}\n"
+	"fragment float4 glass_blur_fs(PO in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float2& dir [[buffer(0)]]) {\n"
+	"  float3 c = t.sample(s, in.uv).rgb * 0.2270270270;\n"
+	"  c += (t.sample(s, in.uv + dir * 1.3846153846).rgb + t.sample(s, in.uv - dir * 1.3846153846).rgb) * 0.3162162162;\n"
+	"  c += (t.sample(s, in.uv + dir * 3.2307692308).rgb + t.sample(s, in.uv - dir * 3.2307692308).rgb) * 0.0702702703;\n"
+	"  return float4(c, 1.0);\n"
+	"}\n"
+	"struct GU { float4 rect, pic, p; };\n" /* (sprite_vs reads rect, and pic as its uv: unused) p: r, saturation, brightness, alpha */
+	"fragment float4 glass_fs(SO in [[stage_in]], constant GU& u [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+	"  float2 h = u.rect.zw * 0.5, c = u.rect.xy + h;\n"
+	"  float r = min(u.p.x, min(h.x, h.y));\n"
+	"  float2 q = abs(in.pos.xy - c) - (h - r);\n"
+	"  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n"
+	"  float a = saturate(0.5 - d) * u.p.w;\n"
+	"  if (a <= 0.0) discard_fragment();\n"
+	"  float2 uv = (in.pos.xy - u.pic.xy) / u.pic.zw;\n"
+	"  float on = (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0) ? 1.0 : 0.0;\n" /* off the picture: black, as the drawable is */
+	"  float3 col = t.sample(s, saturate(uv)).rgb * on;\n"
+	"  float l = dot(col, float3(0.2126, 0.7152, 0.0722));\n"
+	"  col = saturate(mix(float3(l), col, u.p.y) * u.p.z);\n"
+	"  return float4(col * a, a);\n"
 	"}\n"
 	"fragment float4 present_fs(PO in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
 	"  return float4(t.sample(s, in.uv).rgb, 1.0);\n"
@@ -13346,19 +13613,36 @@ enum {
 	LABEL_W = 256,
 	LABEL_H = 96,
 	LABEL_COLS = 4,
-	LABEL_ROWS = 4,
+	LABEL_ROWS =
+		10, /* 40 labels: a portrait panel's macro row, shoulders and menu buttons too */
 };
 static id<MTLTexture> g_labels;
-static char g_label_text[LABEL_COLS * LABEL_ROWS][8];
+static char g_label_text[LABEL_COLS * LABEL_ROWS][12];
+static uint64_t g_label_used[LABEL_COLS *
+			     LABEL_ROWS]; /* the draw it was last used in */
 static int g_nlabels;
+static uint64_t g_label_draw; /* draw_touch's count */
 
+/* a label's cell: the one it has, else a new one, else the one least recently used (macro names change
+ * with the set: the atlas never fills) */
 static int label_cell(const char *text)
 {
 	for (int i = 0; i < g_nlabels; ++i)
 		if (!strcmp(g_label_text[i], text))
-			return i;
-	if (g_nlabels == LABEL_COLS * LABEL_ROWS || !g_labels)
+			return g_label_used[i] = g_label_draw, i;
+	if (!g_labels)
 		return -1;
+	int i = g_nlabels;
+	if (g_nlabels == LABEL_COLS * LABEL_ROWS) {
+		i = 0;
+		for (int k = 1; k < g_nlabels; ++k)
+			if (g_label_used[k] < g_label_used[i])
+				i = k;
+		if (g_label_used[i] ==
+		    g_label_draw) /* every cell in this draw: none to give */
+			return -1;
+	} else
+		++g_nlabels;
 	uint8_t *px = (uint8_t *)calloc(LABEL_W * LABEL_H, 1);
 	CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
 	CGContextRef ctx =
@@ -13386,8 +13670,8 @@ static int label_cell(const char *text)
 	CGContextSetTextPosition(ctx, -b.origin.x - b.size.width * 0.5,
 				 -b.origin.y - b.size.height * 0.5);
 	CTLineDraw(line, ctx);
-	int i = g_nlabels++;
 	snprintf(g_label_text[i], sizeof g_label_text[i], "%s", text);
+	g_label_used[i] = g_label_draw;
 	[g_labels replaceRegion:MTLRegionMake2D(
 					(NSUInteger)(i % LABEL_COLS) * LABEL_W,
 					(NSUInteger)(i / LABEL_COLS) * LABEL_H,
@@ -13447,6 +13731,246 @@ static void draw_wallpaper(id<MTLRenderCommandEncoder> e, NSUInteger w,
 	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
 
+/* a job's skin's colours for the plain shapes (gfx_set_touch_theme): glass top, glass bottom, rim, pressed
+ * rim, rgb + 1 each; all 0 (crystal) keeps the shader's own */
+static float g_touch_theme[16];
+static int g_touch_ios; /* Full UI's iOS look over the skin (gfx_set_touch_ios) */
+void gfx_set_touch_ios(int on)
+{
+	g_touch_ios = on != 0;
+}
+
+void gfx_set_touch_theme(const float *rgb12)
+{
+	float t[16] = { 0 };
+	if (rgb12)
+		for (int i = 0; i < 4; ++i)
+			t[i * 4] = rgb12[i * 3],
+			      t[i * 4 + 1] = rgb12[i * 3 + 1],
+			      t[i * 4 + 2] = rgb12[i * 3 + 2],
+			      t[i * 4 + 3] = 1.0f;
+	memcpy(g_touch_theme, t,
+	       sizeof t); /* (read by the present's thread: a frame of mixed colours at worst) */
+}
+
+/* one of the touch shader's quads: a control drawn in shapes (touch_fs) */
+static void touch_quad(id<MTLRenderCommandEncoder> e, const GfxTouchShape *t)
+{
+	struct {
+		float rect[4], cell[4];
+		uint32_t kind, sym, pressed;
+		float alpha;
+		float th[16]; /* the skin's colours (touch_fs's TU.th; all 0: the shader's own) */
+	} u;
+	memset(&u, 0, sizeof u);
+	memcpy(u.th, g_touch_theme, sizeof u.th);
+	if (g_touch_ios)
+		u.th[3] = 2.0f; /* (touch_fs: th[0].w over 1.5) */
+	float hw = t->hw,
+	      hh = (t->kind == GFX_TOUCH_PILL || t->kind == GFX_TOUCH_INK) ?
+			   t->hh :
+			   t->hw;
+	u.rect[0] = t->x - hw / 0.86f,
+	u.rect[1] = t->y - hh / 0.86f; /* the body 0.86 of the quad */
+	u.rect[2] = 2 * hw / 0.86f, u.rect[3] = 2 * hh / 0.86f;
+	u.kind = t->kind == GFX_TOUCH_PILL ? 2u :
+		 t->kind == GFX_TOUCH_RING ? 3u :
+		 t->kind == GFX_TOUCH_KNOB ? 4u :
+		 t->kind == GFX_TOUCH_INK  ? 5u :
+		 t->kind == GFX_TOUCH_BACK ? 0u :
+					     1u;
+	if (t->kind == GFX_TOUCH_GLOW) /* a light hw round, no body */
+	{
+		u.kind = 7u;
+		u.rect[0] = t->x - t->hw, u.rect[1] = t->y - t->hw,
+		u.rect[2] = u.rect[3] = 2 * t->hw;
+	}
+	if (t->kind ==
+	    GFX_TOUCH_PANEL) /* (hot-strip) Full UI's glass panel, exactly hw by hh */
+	{
+		u.kind = 9u;
+		u.rect[0] = t->x - t->hw, u.rect[1] = t->y - t->hh,
+		u.rect[2] = 2 * t->hw, u.rect[3] = 2 * t->hh;
+	}
+	if (t->kind ==
+	    GFX_TOUCH_STROKE) /* (hot-art) a ring on the centre line hw by hh, sym / 100 pixels wide: the quad that
+                                      * and half the ring and a pixel more (touch_fs kind 10) */
+	{
+		float m = (float)t->sym * 0.005f + 1.0f;
+		u.kind = 10u;
+		u.rect[0] = t->x - t->hw - m, u.rect[1] = t->y - t->hh - m,
+		u.rect[2] = 2 * (t->hw + m), u.rect[3] = 2 * (t->hh + m);
+	}
+	if (t->kind == GFX_TOUCH_BAR) /* a flat bar, exactly hw by hh */
+	{
+		u.kind = 8u;
+		u.rect[0] = t->x - t->hw, u.rect[1] = t->y - t->hh,
+		u.rect[2] = 2 * t->hw, u.rect[3] = 2 * t->hh;
+	}
+	u.sym = (uint32_t)t->sym, u.alpha = t->alpha;
+	/* pressed is a count for the signal bars (0-4 lit), a flag for the rest: flattened to 1 it lit
+     * one bar, red, whatever the connection */
+	u.pressed = t->sym == GFX_SYM_SIGNAL ?
+			    (uint32_t)(t->pressed < 0 ? 0 :
+				       t->pressed > 4 ? 4 :
+							t->pressed) :
+			    t->pressed != 0;
+	if (g_touch_ios && t->sym != GFX_SYM_SIGNAL &&
+	    t->pressed >
+		    0) /* Full UI's iOS pad: its bits (gfx.h GFX_PRESS_*) */
+		u.pressed = (uint32_t)t->pressed;
+	int cell = t->label[0] && !t->sym && u.kind != 7u && u.kind != 8u ?
+			   label_cell(t->label) :
+			   -1;
+	if (cell >= 0) {
+		u.cell[0] = (float)(cell % LABEL_COLS) / LABEL_COLS,
+		u.cell[1] = (float)(cell / LABEL_COLS) / LABEL_ROWS;
+		u.cell[2] = 1.0f / LABEL_COLS, u.cell[3] = 1.0f / LABEL_ROWS;
+	}
+	[e setVertexBytes:&u length:sizeof u atIndex:0];
+	[e setFragmentBytes:&u length:sizeof u atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+		vertexStart:0
+		vertexCount:4];
+}
+
+/* a label alone, outlined (touch_fs's kind 6), in a box lw wide (the atlas's 8:3) centred at x, y */
+static void touch_label(id<MTLRenderCommandEncoder> e, const char *text,
+			float x, float y, float lw, float alpha)
+{
+	int cell = label_cell(text);
+	if (cell < 0)
+		return;
+	struct {
+		float rect[4], cell[4];
+		uint32_t kind, sym, pressed;
+		float alpha;
+		float th[16]; /* the skin's colours (touch_fs's TU.th; all 0: the shader's own) */
+	} u;
+	memset(&u, 0, sizeof u);
+	float lh = lw * 0.375f;
+	u.rect[0] = x - lw * 0.5f, u.rect[1] = y - lh * 0.5f, u.rect[2] = lw,
+	u.rect[3] = lh;
+	u.cell[0] = (float)(cell % LABEL_COLS) / LABEL_COLS,
+	u.cell[1] = (float)(cell / LABEL_COLS) / LABEL_ROWS;
+	u.cell[2] = 1.0f / LABEL_COLS, u.cell[3] = 1.0f / LABEL_ROWS;
+	u.kind = 6u, u.alpha = alpha;
+	[e setVertexBytes:&u length:sizeof u atIndex:0];
+	[e setFragmentBytes:&u length:sizeof u atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+		vertexStart:0
+		vertexCount:4];
+}
+
+/* a picture (g_art) over x, y, w, h: uv its part of the picture; bright over 1 lighter (a press) */
+static void sprite(id<MTLRenderCommandEncoder> e, id<MTLTexture> t, float x,
+		   float y, float w, float h, const float uv[4], float bright,
+		   float alpha)
+{
+	struct {
+		float rect[4], uv[4], tint[4];
+	} u = { { x, y, w, h },
+		{ uv[0], uv[1], uv[2], uv[3] },
+		{ bright, bright, bright, alpha } };
+	[e setVertexBytes:&u length:sizeof u atIndex:0];
+	[e setFragmentBytes:&u length:sizeof u atIndex:0];
+	[e setFragmentTexture:t atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+		vertexStart:0
+		vertexCount:4];
+}
+
+/* the pictures handed over since the last frame, as textures (before the frame's encoder) */
+static void art_upload(void)
+{
+	pthread_mutex_lock(&g_art_lock);
+	id<MTLCommandBuffer> cb = nil;
+	id<MTLBlitCommandEncoder> blit = nil;
+	for (int i = 0; i < GFX_ART_COUNT; ++i) {
+		if (!g_art[i].rgba)
+			continue;
+		MTLTextureDescriptor *d = [MTLTextureDescriptor
+			texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+						     width:(NSUInteger)g_art[i].w
+						    height:(NSUInteger)g_art[i].h
+						 mipmapped:YES];
+		d.storageMode = MTLStorageModeShared;
+		d.usage = MTLTextureUsageShaderRead;
+		id<MTLTexture> t = [g_dev newTextureWithDescriptor:d];
+		if (t) {
+			[t replaceRegion:MTLRegionMake2D(0, 0,
+							 (NSUInteger)g_art[i].w,
+							 (NSUInteger)g_art[i].h)
+				mipmapLevel:0
+				  withBytes:g_art[i].rgba
+				bytesPerRow:(NSUInteger)g_art[i].w * 4];
+			if (!cb)
+				cb = [g_queue commandBuffer],
+				blit = [cb blitCommandEncoder];
+			[blit generateMipmapsForTexture:t];
+		}
+		[g_art[i].tex release];
+		g_art[i].tex = t;
+		free(g_art[i].rgba);
+		g_art[i].rgba = NULL;
+	}
+	if (blit)
+		[blit endEncoding],
+			[cb commit]; /* queued ahead of the frame's own */
+	pthread_mutex_unlock(&g_art_lock);
+}
+
+static void sprite_begin(id<MTLRenderCommandEncoder> e, const float size[2])
+{
+	[e setRenderPipelineState:g_sprite_pipe];
+	[e setVertexBytes:size length:sizeof(float) * 2 atIndex:1];
+	[e setFragmentSamplerState:g_art_samp atIndex:0];
+}
+
+/* The picture behind the band and the pad (a GFX_ART_BG shape): before the band, so the band's own
+ * (gui.cpp, the same part of it) and the pad's meet. Filled as the picture covers it, centred. */
+static void draw_backdrop(id<MTLRenderCommandEncoder> e, NSUInteger w,
+			  NSUInteger h)
+{
+	GfxTouchShape bg;
+	int have = 0;
+	pthread_mutex_lock(&g_touch_lock);
+	for (int i = 0; i < g_ntouch && !have; ++i)
+		if ((g_touch[i].kind == GFX_TOUCH_ART &&
+		     g_touch[i].sym == GFX_ART_BG) ||
+		    g_touch[i].kind == GFX_TOUCH_PANEL)
+			bg = g_touch[i], have = 1;
+	pthread_mutex_unlock(&g_touch_lock);
+	if (have &&
+	    bg.kind ==
+		    GFX_TOUCH_PANEL) /* (hot-strip) Full UI's glass, in the touch shader (its labels made by draw_touch) */
+	{
+		if (!g_touch_pipe || !g_labels)
+			return;
+		float size[2] = { (float)w, (float)h };
+		[e setViewport:(MTLViewport){ 0, 0, w, h, 0, 1 }];
+		[e setRenderPipelineState:g_touch_pipe];
+		[e setVertexBytes:size length:sizeof size atIndex:1];
+		[e setFragmentTexture:g_labels atIndex:0];
+		[e setFragmentSamplerState:g_present_samp atIndex:0];
+		touch_quad(e, &bg);
+		return;
+	}
+	id<MTLTexture> t = g_art[GFX_ART_BG].tex;
+	if (!have || !t || !g_sprite_pipe || bg.hw <= 0 || bg.hh <= 0)
+		return;
+	float size[2] = { (float)w, (float)h }, uv[4] = { 0, 0, 1, 1 };
+	float aw = bg.hw / bg.hh, ia = (float)t.width / (float)t.height;
+	if (ia > aw)
+		uv[2] = aw / ia, uv[0] = (1 - uv[2]) * 0.5f;
+	else
+		uv[3] = ia / aw, uv[1] = (1 - uv[3]) * 0.5f;
+	[e setViewport:(MTLViewport){ 0, 0, w, h, 0, 1 }];
+	sprite_begin(e, size);
+	sprite(e, t, bg.x - bg.hw, bg.y - bg.hh, bg.hw * 2, bg.hh * 2, uv, 1.0f,
+	       bg.alpha);
+}
+
 static void draw_touch(id<MTLRenderCommandEncoder> e, NSUInteger w,
 		       NSUInteger h)
 {
@@ -13457,6 +13981,7 @@ static void draw_touch(id<MTLRenderCommandEncoder> e, NSUInteger w,
 	pthread_mutex_unlock(&g_touch_lock);
 	if (!n || !g_touch_pipe)
 		return;
+	++g_label_draw;
 	if (!g_labels) {
 		MTLTextureDescriptor *d = [MTLTextureDescriptor
 			texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
@@ -13469,37 +13994,501 @@ static void draw_touch(id<MTLRenderCommandEncoder> e, NSUInteger w,
 	}
 	float size[2] = { (float)w, (float)h };
 	[e setViewport:(MTLViewport){ 0, 0, w, h, 0, 1 }];
-	[e setRenderPipelineState:g_touch_pipe];
-	[e setVertexBytes:size length:sizeof size atIndex:1];
-	[e setFragmentTexture:g_labels atIndex:0];
-	[e setFragmentSamplerState:g_present_samp atIndex:0];
+	int pipe = 0; /* 1 the touch shader's, 2 the pictures' */
 	for (int i = 0; i < n; ++i) {
-		const GfxTouchShape *t = &shapes[i];
-		struct {
-			float rect[4], cell[4];
-			uint32_t kind, sym, pressed;
-			float alpha;
-		} u;
-		memset(&u, 0, sizeof u);
-		float hw = t->hw,
-		      hh = t->kind == GFX_TOUCH_PILL ? t->hh : t->hw;
-		u.rect[0] = t->x - hw / 0.86f,
-		u.rect[1] = t->y - hh / 0.86f; /* the body 0.86 of the quad */
-		u.rect[2] = 2 * hw / 0.86f, u.rect[3] = 2 * hh / 0.86f;
-		u.kind = t->kind == GFX_TOUCH_PILL ? 2u :
-			 t->kind == GFX_TOUCH_RING ? 3u :
-			 t->kind == GFX_TOUCH_KNOB ? 4u :
-			 t->kind == GFX_TOUCH_BACK ? 0u :
-						     1u;
-		u.sym = (uint32_t)t->sym, u.pressed = t->pressed != 0,
-		u.alpha = t->alpha;
-		int cell = t->label[0] && !t->sym ? label_cell(t->label) : -1;
-		if (cell >= 0) {
-			u.cell[0] = (float)(cell % LABEL_COLS) / LABEL_COLS,
-			u.cell[1] = (float)(cell / LABEL_COLS) / LABEL_ROWS;
-			u.cell[2] = 1.0f / LABEL_COLS,
-			u.cell[3] = 1.0f / LABEL_ROWS;
+		GfxTouchShape t = shapes[i];
+		if (t.kind ==
+		    GFX_TOUCH_PANEL) /* drawn under the band (draw_backdrop) */
+			continue;
+		if (t.kind == GFX_TOUCH_ART) {
+			if (t.sym ==
+			    GFX_ART_BG) /* drawn under the band (draw_backdrop) */
+				continue;
+			id<MTLTexture> tex =
+				t.sym >= 0 && t.sym < GFX_ART_COUNT ?
+					g_art[t.sym].tex :
+					nil;
+			int gem = t.sym >= GFX_ART_TRIANGLE &&
+				  t.sym <= GFX_ART_CROSS;
+			if (tex && g_sprite_pipe && t.sym == GFX_ART_KRAKEN &&
+			    t.label[0]) /* (hot-strip) the strip's Full UI button: a
+                                                                                    * rounded body, the emblem over its label */
+			{
+				static const float whole[4] = { 0, 0, 1, 1 };
+				GfxTouchShape b = t;
+				b.kind = GFX_TOUCH_PILL, b.sym = 0,
+				b.label[0] = 0, b.hw = t.hw * 0.9f,
+				b.hh = t.hh * 0.9f;
+				if (pipe != 1) {
+					[e setRenderPipelineState:g_touch_pipe];
+					[e setVertexBytes:size
+						   length:sizeof size
+						  atIndex:1];
+					[e setFragmentTexture:g_labels
+						      atIndex:0];
+					[e setFragmentSamplerState:g_present_samp
+							   atIndex:0];
+					pipe = 1;
+				}
+				touch_quad(e, &b);
+				float k = t.hw * 0.62f, ey = t.y - t.hh * 0.2f;
+				sprite_begin(e, size), pipe = 2;
+				sprite(e, tex, t.x - k, ey - k, k * 2, k * 2,
+				       whole, t.pressed ? 1.4f : 1.0f, t.alpha);
+				[e setRenderPipelineState:g_touch_pipe];
+				[e setVertexBytes:size
+					   length:sizeof size
+					  atIndex:1];
+				[e setFragmentTexture:g_labels atIndex:0];
+				[e setFragmentSamplerState:g_present_samp
+						   atIndex:0];
+				pipe = 1;
+				touch_label(e, t.label, t.x, t.y + t.hh * 0.62f,
+					    t.hw * 1.6f, t.alpha);
+				continue;
+			}
+			if (tex && g_sprite_pipe) {
+				static const float whole[4] = { 0, 0, 1, 1 };
+				if (pipe != 2)
+					sprite_begin(e, size), pipe = 2;
+				sprite(e, tex, t.x - t.hw, t.y - t.hh, t.hw * 2,
+				       t.hh * 2, whole, t.pressed ? 1.4f : 1.0f,
+				       t.alpha);
+				if (t.label[0]) {
+					if (pipe != 1) {
+						[e setRenderPipelineState:
+								g_touch_pipe];
+						[e setVertexBytes:size
+							   length:sizeof size
+							  atIndex:1];
+						[e setFragmentTexture:g_labels
+							      atIndex:0];
+						[e setFragmentSamplerState:
+								g_present_samp
+								   atIndex:0];
+						pipe = 1;
+					}
+					/* a gem's centred under it, small (Onzozo: beside the gems they covered them); a pill's
+                     * across the middle of it */
+					float lw = gem ? t.hw * 1.8f :
+							 t.hw * 1.5f;
+					touch_label(
+						e, t.label, t.x,
+						gem ? t.y + t.hh +
+								lw * 0.375f *
+									0.5f +
+								1.0f :
+						      t.y,
+						lw, t.alpha);
+				}
+				continue;
+			}
+			/* no picture: the plain kind it stands for */
+			if (t.sym == GFX_ART_PILL || t.sym == GFX_ART_PILL_LIT)
+				t.kind = GFX_TOUCH_PILL, t.hw /= 1.12f,
+				t.pressed = t.pressed ||
+					    t.sym == GFX_ART_PILL_LIT,
+				t.sym = 0;
+			else if (t.sym == GFX_ART_DPAD)
+				t.kind = GFX_TOUCH_RING,
+				t.hw = t.hh = t.hw / 1.06f,
+				t.sym = GFX_SYM_DISC;
+			else if (t.sym ==
+				 GFX_ART_KRAKEN) /* (hot-host) the Kraken button without its emblem: a "Touch" pill (the strip's: its label) */
+			{
+				int own = t.label[0] != 0;
+				t.kind = GFX_TOUCH_PILL,
+				t.hh *= own ? 0.9f : 0.5f,
+				t.hw *= own ? 0.9f : 1.0f, t.sym = 0;
+				if (!own)
+					snprintf(t.label, sizeof t.label,
+						 "Touch");
+			} else if (gem)
+				t.kind = GFX_TOUCH_BUTTON, t.label[0] = 0,
+				t.sym = t.sym == GFX_ART_TRIANGLE ?
+						GFX_SYM_TRIANGLE :
+					t.sym == GFX_ART_SQUARE ?
+						GFX_SYM_SQUARE :
+					t.sym == GFX_ART_CIRCLE ?
+						GFX_SYM_CIRCLE :
+						GFX_SYM_CROSS;
+			else
+				t.kind = GFX_TOUCH_RING,
+				t.hw = t.hh = t.hw / 1.25f, t.sym = 0;
 		}
+		if (pipe != 1) {
+			[e setRenderPipelineState:g_touch_pipe];
+			[e setVertexBytes:size length:sizeof size atIndex:1];
+			[e setFragmentTexture:g_labels atIndex:0];
+			[e setFragmentSamplerState:g_present_samp atIndex:0];
+			pipe = 1;
+		}
+		touch_quad(e, &t);
+	}
+}
+#endif
+
+#if TARGET_OS_IPHONE
+/* iOS in the background (a game kept going by the audio background mode, its network alive): no
+ * drawable is asked for (nextDrawable would block on a layer that is not shown) and the frames are
+ * paced at about 30 a second, the game's own loop and network ticking on */
+static SDL_AtomicInt g_background;
+static bool SDLCALL background_watch(void *unused, SDL_Event *e)
+{
+	(void)unused;
+	if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND)
+		SDL_SetAtomicInt(&g_background, 1);
+	else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND)
+		SDL_SetAtomicInt(&g_background, 0);
+	return true;
+}
+#endif
+
+/* Full UI's crops, blended into an encoder on a surface w x h */
+static void draw_crop(id<MTLRenderCommandEncoder> e, NSUInteger w, NSUInteger h)
+{
+	if (!g_crop.tex || !g_crop.tex->view || !g_crop_pipe || g_crop.n <= 0)
+		return;
+	float size[2] = { (float)w, (float)h };
+	struct {
+		float rect[4], uv[4], tint[4];
+	} u = { { 0, 0, 0, 0 },
+		{ 0, 0, 0, 0 },
+		{ 1, 1, 1, g_crop.keyed ? 1.0f : 2.0f } };
+	[e setViewport:(MTLViewport){ 0, 0, w, h, 0, 1 }];
+	[e setRenderPipelineState:g_crop_pipe];
+	[e setVertexBytes:size length:sizeof size atIndex:1];
+	[e setFragmentTexture:g_crop.tex->view atIndex:0];
+	[e setFragmentSamplerState:g_present_samp atIndex:0];
+	for (int i = 0; i < g_crop.n; ++i) {
+		memcpy(u.rect, g_crop.q[i], sizeof u.rect);
+		memcpy(u.uv, g_crop.q[i] + 4, sizeof u.uv);
+		if (u.rect[2] <= 0.0f || u.rect[3] <= 0.0f)
+			continue;
+		[e setVertexBytes:&u length:sizeof u atIndex:0];
+		[e setFragmentBytes:&u length:sizeof u atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+			vertexStart:0
+			vertexCount:4];
+	}
+}
+
+#if TARGET_OS_IPHONE
+/* The touch panel's band (gfx_set_panel): set on the game's thread just before the present */
+static struct {
+	GfxTex *tex;
+	int x, y, w, h;
+	int see_through; /* gfx_set_panel_see_through */
+	float alpha; /* gfx_set_panel_alpha (stored as 1 - alpha: 0 at rest) */
+} g_panel;
+
+void gfx_set_panel(GfxTex *tex, int x, int y, int w, int h)
+{
+	g_panel.tex = tex, g_panel.x = x, g_panel.y = y, g_panel.w = w,
+	g_panel.h = h;
+}
+void gfx_set_panel_see_through(int on)
+{
+	g_panel.see_through = on;
+}
+void gfx_set_panel_alpha(float a)
+{
+	g_panel.alpha = 1.0f - (a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a);
+}
+
+static void draw_panel(id<MTLRenderCommandEncoder> e, NSUInteger w,
+		       NSUInteger h)
+{
+	if (!g_panel.tex || !g_panel.tex->view || g_panel.w <= 0 ||
+	    g_panel.h <= 0 || !g_present_pipe)
+		return;
+	if (g_panel.see_through &&
+	    g_panel_pipe) /* over the game, its clear parts showing the game */
+	{
+		/* the whole drawable: the game's present may have left the viewport on its own rectangle (a
+         * picture with a floor, Full UI's floating layout); draw_backdrop only resets it when the crystal
+         * art's backdrop is up, so with iOS's pad the panel was squeezed into the picture's height
+         * (round 7: Onzozo's first live test - tiles off their lettering, the readout and black band high).
+         * Only with Full UI's iOS pad: with it off nothing changes (the crystal pad's backdrop resets it) */
+		if (g_touch_ios)
+			[e setViewport:(MTLViewport){ 0, 0, w, h, 0, 1 }];
+		float size[2] = { (float)w, (float)h };
+		struct {
+			float rect[4], uv[4], tint[4];
+		} u = { { (float)g_panel.x, (float)g_panel.y, (float)g_panel.w,
+			  (float)g_panel.h },
+			{ 0, 0, 1, 1 },
+			{ 1, 1, 1, 1 } };
+		[e setRenderPipelineState:g_panel_pipe];
+		[e setVertexBytes:size length:sizeof size atIndex:1];
+		[e setVertexBytes:&u length:sizeof u atIndex:0];
+		[e setFragmentTexture:g_panel.tex->view atIndex:0];
+		[e setFragmentSamplerState:g_present_samp atIndex:0];
+		const float k = 1.0f - g_panel.alpha;
+		[e setFragmentBytes:&k length:sizeof k atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
+			vertexStart:0
+			vertexCount:4];
+		return;
+	}
+	float none = 0.0f;
+	[e setViewport:(MTLViewport){ g_panel.x, g_panel.y, g_panel.w,
+				      g_panel.h, 0, 1 }];
+	[e setRenderPipelineState:g_present_pipe];
+	[e setFragmentBytes:&none length:sizeof none atIndex:0];
+	[e setFragmentTexture:g_panel.tex->view atIndex:0];
+	[e setFragmentSamplerState:g_present_samp atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e setViewport:(MTLViewport){ 0, 0, w, h, 0, 1 }];
+}
+#else
+/* macOS: the bands' window beside the game's (host/bandwin.c), its layer handed over by
+ * gfx_set_panel_window; the panel's render target (gfx_set_panel, its x and y unused) fills it */
+static struct {
+	GfxTex *tex;
+	int w, h;
+} g_panel;
+static CAMetalLayer *g_band_layer;
+static pthread_mutex_t g_band_lock = PTHREAD_MUTEX_INITIALIZER;
+void gfx_set_panel(GfxTex *tex, int x, int y, int w, int h)
+{
+	(void)x, (void)y;
+	g_panel.tex = tex, g_panel.w = w, g_panel.h = h;
+}
+void gfx_set_panel_see_through(int on)
+{
+	(void)on;
+}
+void gfx_set_panel_alpha(float a)
+{
+	(void)a;
+}
+
+void gfx_set_panel_window(void *layer)
+{
+	CAMetalLayer *l = (CAMetalLayer *)layer;
+	if (l && g_dev) {
+		l.device = g_dev;
+		l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+		l.framebufferOnly = YES;
+		l.displaySyncEnabled =
+			NO; /* the game's layer paces the frame: this one never waits on it */
+		l.allowsNextDrawableTimeout = YES;
+	}
+	pthread_mutex_lock(&g_band_lock);
+	if (l != g_band_layer) {
+		[l retain];
+		[g_band_layer release];
+		g_band_layer = l;
+	}
+	pthread_mutex_unlock(&g_band_lock);
+}
+
+/* after the game's present, in the same command buffer: the panel's target into the bands' window */
+static void present_band(void)
+{
+	int panel = g_panel.tex && g_panel.tex->view && g_panel.w > 0 &&
+		    g_panel.h > 0;
+	int crop = g_crop.tex && g_crop.tex->view && g_crop_pipe &&
+		   g_crop.n > 0 && (panel || (g_crop.bw > 0 && g_crop.bh > 0));
+	if ((!panel && !crop) || !g_present_pipe)
+		return;
+	pthread_mutex_lock(&g_band_lock);
+	CAMetalLayer *l = [g_band_layer retain];
+	pthread_mutex_unlock(&g_band_lock);
+	if (!l)
+		return;
+	int lw = panel ? g_panel.w : g_crop.bw,
+	    lh = panel ? g_panel.h : g_crop.bh;
+	if (l.drawableSize.width != lw || l.drawableSize.height != lh)
+		l.drawableSize = CGSizeMake(lw, lh);
+	id<CAMetalDrawable> d = [l nextDrawable];
+	if (d) {
+		MTLRenderPassDescriptor *p =
+			[MTLRenderPassDescriptor renderPassDescriptor];
+		p.colorAttachments[0].texture = d.texture;
+		p.colorAttachments[0].loadAction =
+			panel ? MTLLoadActionDontCare : MTLLoadActionClear;
+		p.colorAttachments[0].clearColor =
+			MTLClearColorMake(0, 0, 0, 1);
+		p.colorAttachments[0].storeAction = MTLStoreActionStore;
+		id<MTLRenderCommandEncoder> e =
+			[cmd() renderCommandEncoderWithDescriptor:p];
+		float none = 0.0f;
+		[e setViewport:(MTLViewport){ 0, 0, d.texture.width,
+					      d.texture.height, 0, 1 }];
+		if (panel) {
+			[e setRenderPipelineState:g_present_pipe];
+			[e setFragmentBytes:&none length:sizeof none atIndex:0];
+			[e setFragmentTexture:g_panel.tex->view atIndex:0];
+			[e setFragmentSamplerState:g_present_samp atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle
+				vertexStart:0
+				vertexCount:3];
+		}
+		if (crop) /* Full UI: the game's window in front, over the band */
+			draw_crop(e, d.texture.width, d.texture.height);
+		[e endEncoding];
+		[cmd() presentDrawable:d];
+	}
+	[l release];
+}
+#endif
+
+/* (visuals) Full UI's glass (gfx_set_glass): set on the game's thread before the present, like the panel. The picture
+ * is taken at an eighth (two 4x4 boxes), blurred there (two Gaussian passes each way) and drawn, saturated, into each
+ * rect before the panel goes over it. Only on a frame with rects: none costs nothing. iOS only (the Mac's Bands window
+ * has no picture under it). */
+#define GLASS_MAX 48
+static struct {
+	GfxGlass r[GLASS_MAX];
+	int n;
+	float sigma, sat, bright;
+} g_glass;
+void gfx_set_glass(const GfxGlass *g, int n, float sigma_px, float saturate,
+		   float bright)
+{
+	n = n < 0 ? 0 : n > GLASS_MAX ? GLASS_MAX : n;
+	if (n)
+		memcpy(g_glass.r, g, (size_t)n * sizeof *g);
+	g_glass.n = n, g_glass.sigma = sigma_px, g_glass.sat = saturate,
+	g_glass.bright = bright;
+}
+#if TARGET_OS_IPHONE
+static id<MTLRenderPipelineState> g_glass_down, g_glass_blur, g_glass_pipe;
+static id<MTLTexture>
+	g_glass_t[3]; /* a quarter, an eighth, an eighth (the blur's ping-pong) */
+static uint32_t g_glass_w, g_glass_h;
+static int g_glass_ok = -1;
+static int g_glass_ready; /* this frame's blurred picture is in g_glass_t[1] */
+
+static int glass_up(void)
+{
+	if (g_glass_ok >= 0)
+		return g_glass_ok;
+	g_glass_ok = 0;
+	MTLRenderPipelineDescriptor *pd =
+		[[MTLRenderPipelineDescriptor alloc] init];
+	id<MTLFunction> vf = [g_util newFunctionWithName:@"present_vs"],
+			ff = [g_util newFunctionWithName:@"glass_down_fs"];
+	pd.vertexFunction = vf, pd.fragmentFunction = ff;
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	g_glass_down = [g_dev newRenderPipelineStateWithDescriptor:pd
+							     error:NULL];
+	[ff release];
+	ff = [g_util newFunctionWithName:@"glass_blur_fs"];
+	pd.fragmentFunction = ff;
+	g_glass_blur = [g_dev newRenderPipelineStateWithDescriptor:pd
+							     error:NULL];
+	[ff release];
+	[vf release];
+	vf = [g_util newFunctionWithName:@"sprite_vs"],
+	ff = [g_util newFunctionWithName:@"glass_fs"];
+	pd.vertexFunction = vf, pd.fragmentFunction = ff;
+	pd.colorAttachments[0].blendingEnabled = YES; /* premultiplied */
+	pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+	pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+	pd.colorAttachments[0].destinationRGBBlendFactor =
+		MTLBlendFactorOneMinusSourceAlpha;
+	pd.colorAttachments[0].destinationAlphaBlendFactor =
+		MTLBlendFactorOneMinusSourceAlpha;
+	g_glass_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd
+							     error:NULL];
+	[ff release];
+	[vf release];
+	[pd release];
+	g_glass_ok = g_glass_down && g_glass_blur && g_glass_pipe;
+	if (!g_glass_ok)
+		fprintf(stderr,
+			"[recomp] gfx: Full UI glass off (its pipelines did not build)\n");
+	return g_glass_ok;
+}
+
+static void glass_pass(id<MTLTexture> dst, id<MTLRenderPipelineState> pipe,
+		       id<MTLTexture> src, float vx, float vy)
+{
+	MTLRenderPassDescriptor *p =
+		[MTLRenderPassDescriptor renderPassDescriptor];
+	p.colorAttachments[0].texture = dst;
+	p.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+	p.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> e =
+		[cmd() renderCommandEncoderWithDescriptor:p];
+	float v[2] = { vx, vy };
+	[e setRenderPipelineState:pipe];
+	[e setFragmentBytes:v length:sizeof v atIndex:0];
+	[e setFragmentTexture:src atIndex:0];
+	[e setFragmentSamplerState:g_art_samp
+			   atIndex:0]; /* (linear, clamped to the edge) */
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+}
+
+/* the picture blurred into g_glass_t[1], before the present's own pass (flush_pass has ended the game's) */
+static void glass_prepare(GfxTex *bb)
+{
+	g_glass_ready = 0;
+	if (!g_glass.n || !bb || !bb->view || !glass_up())
+		return;
+	uint32_t w = ((uint32_t)bb->view.width + 7) / 8,
+		 h = ((uint32_t)bb->view.height + 7) / 8;
+	if (w < 8 || h < 8)
+		return;
+	if (!g_glass_t[0] || g_glass_w != w || g_glass_h != h) {
+		for (int i = 0; i < 3; ++i) {
+			[g_glass_t[i] release];
+			MTLTextureDescriptor *d = [MTLTextureDescriptor
+				texture2DDescriptorWithPixelFormat:
+					MTLPixelFormatBGRA8Unorm
+							     width:i ? w : w * 2
+							    height:i ? h : h * 2
+							 mipmapped:NO];
+			d.usage = MTLTextureUsageRenderTarget |
+				  MTLTextureUsageShaderRead;
+			d.storageMode = MTLStorageModePrivate;
+			g_glass_t[i] = [g_dev newTextureWithDescriptor:d];
+		}
+		g_glass_w = w, g_glass_h = h;
+		if (!g_glass_t[0] || !g_glass_t[1] || !g_glass_t[2])
+			return;
+	}
+	glass_pass(g_glass_t[0], g_glass_down, bb->view,
+		   1.0f / (float)bb->view.width, 1.0f / (float)bb->view.height);
+	glass_pass(g_glass_t[1], g_glass_down, g_glass_t[0], 0.5f / (float)w,
+		   0.5f / (float)h);
+	/* the theme's blur (sigma, drawable pixels) at an eighth; each pair of passes is a Gaussian of about 1.75 steps */
+	float sig = fmaxf(1.0f, g_glass.sigma / 8.0f),
+	      step = fminf(4.0f, fmaxf(0.5f, sig / (1.75f * 1.41421356f)));
+	for (int k = 0; k < 2; ++k) {
+		glass_pass(g_glass_t[2], g_glass_blur, g_glass_t[1],
+			   step / (float)w, 0.0f);
+		glass_pass(g_glass_t[1], g_glass_blur, g_glass_t[2], 0.0f,
+			   step / (float)h);
+	}
+	g_glass_ready = 1;
+}
+
+/* the glass under the panel: pic is where the picture is on the drawable */
+static void draw_glass(id<MTLRenderCommandEncoder> e, NSUInteger w,
+		       NSUInteger h, float px, float py, float pw, float ph)
+{
+	if (!g_glass_ready || !g_glass.n)
+		return;
+	[e setViewport:(MTLViewport){ 0, 0, w, h, 0, 1 }];
+	float size[2] = { (float)w, (float)h };
+	[e setRenderPipelineState:g_glass_pipe];
+	[e setVertexBytes:size length:sizeof size atIndex:1];
+	[e setFragmentTexture:g_glass_t[1] atIndex:0];
+	[e setFragmentSamplerState:g_art_samp atIndex:0];
+	for (int i = 0; i < g_glass.n; ++i) {
+		const GfxGlass *r = &g_glass.r[i];
+		if (r->w <= 0.0f || r->h <= 0.0f || r->a <= 0.0f)
+			continue;
+		struct {
+			float rect[4], pic[4], p[4];
+		} u = { { r->x, r->y, r->w, r->h },
+			{ px, py, pw, ph },
+			{ r->r, g_glass.sat, g_glass.bright, r->a } };
 		[e setVertexBytes:&u length:sizeof u atIndex:0];
 		[e setFragmentBytes:&u length:sizeof u atIndex:0];
 		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip
@@ -13982,6 +14971,21 @@ void gfx_present(GfxTex *bb)
 {
 	if (!g_dev)
 		return;
+#if TARGET_OS_IPHONE
+	static int watching;
+	if (!watching)
+		watching = SDL_AddEventWatch(background_watch, NULL);
+	int background = SDL_GetAtomicInt(&g_background);
+	if (background) {
+		static uint64_t last;
+		uint64_t now = SDL_GetTicks();
+		if (last && now - last < 33)
+			SDL_Delay((Uint32)(33 - (now - last)));
+		last = SDL_GetTicks();
+	}
+#else
+	const int background = 0;
+#endif
 	uint64_t present_start = gfx_profiling || gfx_tracing ? gfx_now_ns() :
 								0;
 	uint64_t acquired = gfx_tracing ? gfx_trace.acquire_ns : 0;
@@ -13989,7 +14993,12 @@ void gfx_present(GfxTex *bb)
 	g_present_thread = pthread_self();
 	@autoreleasepool {
 		flush_pass();
-		if (g_layer && bb) {
+#if TARGET_OS_IPHONE
+		if (g_layer && bb && !background)
+			glass_prepare(
+				bb); /* (visuals) before the present's pass */
+#endif
+		if (g_layer && bb && !background) {
 			int pw = 0, ph = 0;
 			if (g_window)
 				SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
@@ -13997,6 +15006,9 @@ void gfx_present(GfxTex *bb)
 			    (g_layer.drawableSize.width != pw ||
 			     g_layer.drawableSize.height != ph))
 				g_layer.drawableSize = CGSizeMake(pw, ph);
+#if TARGET_OS_IPHONE
+			art_upload();
+#endif
 			id<CAMetalDrawable> drawable = nil;
 			id<MTLTexture> out = nil;
 #if !TARGET_OS_IPHONE
@@ -14116,7 +15128,29 @@ void gfx_present(GfxTex *bb)
 						     gx, gy);
 				}
 #if TARGET_OS_IPHONE
-				draw_touch(e, out.width, out.height);
+				draw_backdrop(e, out.width,
+					      out.height);
+				if (boxed)
+					draw_glass(e, out.width,
+						   out.height,
+						   (float)g_present_rect.x,
+						   (float)g_present_rect.y,
+						   (float)g_present_rect.w,
+						   (float)g_present_rect.h);
+				else
+					draw_glass(
+						e, out.width,
+						out.height, 0.0f,
+						0.0f,
+						(float)out.width,
+						(float)out.height);
+				draw_panel(e, out.width,
+					   out.height);
+				draw_crop(
+					e, out.width,
+					out.height); /* Full UI: over the band */
+				draw_touch(e, out.width,
+					   out.height);
 #endif
 				[e endEncoding];
 #if !TARGET_OS_IPHONE
@@ -14161,6 +15195,7 @@ void gfx_present(GfxTex *bb)
 					[cmd() presentDrawable:drawable];
 				else if (drawable)
 					present_at(drawable, gfx_present_at_ns);
+				present_band();
 #endif
 				bb->used = g_serial;
 			}
@@ -14223,6 +15258,32 @@ void gfx_set_wallpaper(const uint8_t *rgba, int w, int h)
 	free(g_wall.rgba);
 	g_wall.rgba = copy, g_wall.w = w, g_wall.h = h;
 	pthread_mutex_unlock(&g_wall.lock);
+}
+
+void gfx_set_art(int art, const uint8_t *rgba, int w, int h)
+{
+#if TARGET_OS_IPHONE
+	if (art < 0 || art >= GFX_ART_COUNT || !rgba || w <= 0 || h <= 0)
+		return;
+	uint8_t *copy = (uint8_t *)malloc((size_t)w * h * 4);
+	if (!copy)
+		return;
+	for (size_t i = 0; i < (size_t)w * h * 4;
+	     i += 4) /* premultiplied: the pictures blend as One, 1 - alpha */
+	{
+		unsigned a = rgba[i + 3];
+		copy[i] = (uint8_t)((rgba[i] * a + 127) / 255),
+		copy[i + 1] = (uint8_t)((rgba[i + 1] * a + 127) / 255);
+		copy[i + 2] = (uint8_t)((rgba[i + 2] * a + 127) / 255),
+			 copy[i + 3] = (uint8_t)a;
+	}
+	pthread_mutex_lock(&g_art_lock);
+	free(g_art[art].rgba);
+	g_art[art].rgba = copy, g_art[art].w = w, g_art[art].h = h;
+	pthread_mutex_unlock(&g_art_lock);
+#else
+	(void)art, (void)rgba, (void)w, (void)h;
+#endif
 }
 
 void gfx_set_touch_shapes(const GfxTouchShape *shapes, int n)
@@ -14316,8 +15377,8 @@ int gfx_init(void *window, int vsync)
 		g_wall_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd
 								    error:NULL];
 #endif
-		[vf release];
 		[ff release];
+		[vf release];
 		[pd release];
 		/*
 		 * The overlay, blended over the frame. FFXI_FPS=0 hides it, but
@@ -14348,6 +15409,15 @@ int gfx_init(void *window, int vsync)
 						       error:NULL];
 		[ff release];
 		[vf release];
+		vf = [g_util newFunctionWithName:@"sprite_vs"],
+		ff = [g_util newFunctionWithName:@"crop_fs"];
+		pd.vertexFunction = vf;
+		pd.fragmentFunction = ff;
+		g_crop_pipe = [g_dev
+			newRenderPipelineStateWithDescriptor:pd
+						       error:NULL]; /* (blended: SRCALPHA) */
+		[ff release];
+		[vf release];
 #if TARGET_OS_IPHONE
 		vf = [g_util newFunctionWithName:@"touch_vs"],
 		ff = [g_util newFunctionWithName:@"touch_fs"];
@@ -14357,6 +15427,34 @@ int gfx_init(void *window, int vsync)
 			newRenderPipelineStateWithDescriptor:pd
 						       error:NULL];
 		[vf release];
+		[ff release];
+		vf = [g_util newFunctionWithName:@"sprite_vs"],
+		ff = [g_util newFunctionWithName:@"sprite_fs"];
+		pd.vertexFunction = vf;
+		pd.fragmentFunction = ff;
+		pd.colorAttachments[0].sourceRGBBlendFactor =
+			MTLBlendFactorOne; /* premultiplied */
+		pd.colorAttachments[0].sourceAlphaBlendFactor =
+			MTLBlendFactorOne;
+		pd.colorAttachments[0].destinationAlphaBlendFactor =
+			MTLBlendFactorOneMinusSourceAlpha;
+		g_sprite_pipe = [g_dev
+			newRenderPipelineStateWithDescriptor:pd
+						       error:NULL];
+		[ff release];
+		ff = [g_util newFunctionWithName:@"panel_fs"];
+		pd.fragmentFunction = ff;
+		g_panel_pipe = [g_dev
+			newRenderPipelineStateWithDescriptor:pd
+						       error:NULL];
+		[vf release];
+		MTLSamplerDescriptor *ad = [[MTLSamplerDescriptor alloc] init];
+		ad.minFilter = ad.magFilter = MTLSamplerMinMagFilterLinear;
+		ad.mipFilter = MTLSamplerMipFilterLinear;
+		ad.sAddressMode = ad.tAddressMode =
+			MTLSamplerAddressModeClampToEdge;
+		g_art_samp = [g_dev newSamplerStateWithDescriptor:ad];
+		[ad release];
 #endif
 		[ff release];
 		[pd release];

@@ -92,6 +92,13 @@ char *res_utf8_dup(const char *in, int flags);
  */
 uint32_t res_sjis_char(uint8_t lead, uint8_t trail);
 /*
+ * UTF-8 to the game's Shift-JIS (CP932, the 0x85 Latin row). A character with
+ * no Shift-JIS (an emoji) becomes '?', never raw UTF-8; iOS's smart quotes
+ * become plain ones. Writes at most cap-1 bytes and a NUL; returns the full
+ * length.
+ */
+size_t res_sjis_from_utf8(const char *in, char *out, size_t cap);
+/*
  * An auto-translate phrase by its code bytes. A token is
  * FD <kind> <lang> <b2> <b3> FD; pass the middle four. Returns raw game
  * text with its @-references resolved, or NULL if unknown. Kinds: 02 the

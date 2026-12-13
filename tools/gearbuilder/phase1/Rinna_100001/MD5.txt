@@ -1,0 +1,3 @@
+MD5 (GearBuilder.lua) = 06950b930f6795dbf48b6e6459b7902f
+MD5 (builder/BLM.rules.lua) = e5d2da3927ab58ec1f5c7333de5690ed
+MD5 (builder/switch.lua) = 8b8bfdead0f0d362608d4ee37acfea23

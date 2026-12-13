@@ -32,6 +32,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <SDL3/SDL.h>
+
 #include "build.h"
 #include "host.h"
 #include "addons.h"
@@ -455,6 +457,34 @@ Addon *xi_addon_find(const char *name)
 	return NULL;
 }
 
+/* (r17g, after the Drop crash) the last host call an addon's Lua made on this thread: a native fault's log line names
+ * it (the fault itself is in C or the game's code: Lua's own trace is gone with its state) */
+static RT_TLS const char *t_last_call;
+void xi_addon_note_call(const char *what)
+{
+	t_last_call = what;
+}
+int xi_addon_stopped(const char *name)
+{
+	Addon *a = xi_addon_find(name);
+	return a && a->dead;
+}
+/* a stopped addon loaded again (a fresh state; the faulted one stays abandoned): at most once a minute; 1 asked */
+int xi_addon_revive(const char *name)
+{
+	static uint64_t last;
+	Addon *a = xi_addon_find(name);
+	if (!a || !a->dead)
+		return 0;
+	uint64_t now = SDL_GetTicks();
+	if (last && now - last < 60000)
+		return 0;
+	last = now;
+	xi_log("%s: started again after its fault", a->name);
+	xi_addon_reload(a);
+	return 1;
+}
+
 /* Chat mode for the host's own messages: white on most themes. */
 #define XI_CHAT_MODE 207
 
@@ -466,6 +496,149 @@ static void chatf(const char *fmt, ...)
 	vsnprintf(line, sizeof line, fmt, ap);
 	va_end(ap);
 	xi_chat_write(XI_CHAT_MODE, line);
+}
+
+/* --- the watchdog (heal) ----------------------------------------------------------------------
+ * An addon that asks for it (xi.watchdog(), Full UI at its load) is started again by itself when it goes down: a
+ * native fault (its state abandoned, a->dead) or 5 s of continuous errors (unloaded). Backoff 1 s, 5 s, 20 s; after
+ * 3 restarts inside 10 minutes it is left down (given up: the host turns what depends on it off, modern.c, and the
+ * game's own windows are back). A restart that then runs 10 minutes clean empties the count. The new state is told
+ * how often it was restarted and why (xi.watchdog() returns both), so it can come up in a safe mode. A user's own
+ * /addon unload is never undone: only a fault or the error unload counts as down. Game thread, guest lock held. */
+#define WD_MAX 8
+#define WD_TRIES 3
+#define WD_WINDOW_MS 600000ull
+typedef struct Watch {
+	char name[64];
+	int kind;
+	int restarts; /* restarts inside the window */
+	int total; /* restarts this session */
+	int down; /* waiting to be started again */
+	int gave_up;
+	uint64_t first_ms, down_ms, up_ms;
+	char why[200];
+} Watch;
+static Watch g_watch[WD_MAX];
+static unsigned g_nwatch;
+static Watch *watch_find(const char *name)
+{
+	for (unsigned i = 0; i < g_nwatch; ++i)
+		if (!strcmp(g_watch[i].name, name))
+			return &g_watch[i];
+	return NULL;
+}
+/* name went down (why: the first line is kept); nothing if it is not watched or already down */
+static void watch_down(const char *name, const char *why)
+{
+	Watch *w = watch_find(name);
+	if (!w || w->down || w->gave_up)
+		return;
+	w->down = 1;
+	w->down_ms = SDL_GetTicks();
+	const char *nl = strchr(why, '\n');
+	snprintf(w->why, sizeof w->why, "%.*s",
+		 (int)(nl ? (size_t)(nl - why) : strlen(why)), why);
+	xi_log("watchdog: %s went down (%s)", name, w->why);
+}
+/* xi.watchdog([false]): this addon watched (false: no longer); returns its restarts this session and the last reason */
+static int l_watchdog(lua_State *L)
+{
+	Addon *a = xi_current();
+	if (!a)
+		return 0;
+	Watch *w = watch_find(a->name);
+	if (lua_isboolean(L, 1) && !lua_toboolean(L, 1)) {
+		if (w) {
+			*w = g_watch[--g_nwatch];
+			xi_log("watchdog: %s no longer watched", a->name);
+		}
+		return 0;
+	}
+	if (!w && g_nwatch < WD_MAX) {
+		w = &g_watch[g_nwatch++];
+		memset(w, 0, sizeof *w);
+		snprintf(w->name, sizeof w->name, "%s", a->name);
+		xi_log("watchdog: %s watched", a->name);
+	}
+	if (!w)
+		return 0;
+	w->kind = a->kind;
+	lua_pushinteger(L, w->total);
+	if (w->why[0])
+		lua_pushstring(L, w->why);
+	else
+		lua_pushnil(L);
+	return 2;
+}
+/* 1: the watchdog left name down (3 restarts inside 10 minutes) */
+int xi_addon_gave_up(const char *name)
+{
+	Watch *w = watch_find(name);
+	return w && w->gave_up;
+}
+/* the player asked for it again (the Full UI switch): the count emptied; down or gone, started now. 1 if it was */
+int xi_addon_watch_retry(const char *name)
+{
+	Watch *w = watch_find(name);
+	if (!w)
+		return 0;
+	int was = w->down || w->gave_up;
+	w->restarts = 0, w->gave_up = 0, w->first_ms = SDL_GetTicks();
+	if (!was)
+		return 0;
+	w->down = 1, w->down_ms = 0; /* (no wait) */
+	return 1;
+}
+static void watchdog_frame(void)
+{
+	static const uint64_t BACKOFF[WD_TRIES] = { 1000, 5000, 20000 };
+	uint64_t now = SDL_GetTicks();
+	for (unsigned i = 0; i < g_nwatch; ++i) {
+		Watch *w = &g_watch[i];
+		Addon *a = xi_addon_find(w->name);
+		if (!w->down && a && a->dead)
+			watch_down(w->name, "native fault");
+		if (!w->down && w->restarts && now - w->up_ms > WD_WINDOW_MS)
+			w->restarts = 0; /* ran clean long enough */
+		if (!w->down || w->gave_up)
+			continue;
+		if (a && !a->dead && !a->unloading) {
+			w->down =
+				0; /* started again by someone else (/addon reload, the Full UI switch) */
+			continue;
+		}
+		if (!w->restarts || now - w->first_ms > WD_WINDOW_MS)
+			w->restarts = 0, w->first_ms = now;
+		if (w->restarts >= WD_TRIES) {
+			w->gave_up = 1, w->down = 0;
+			xi_log("watchdog: %s left down after %d restarts in 10 minutes (last: %s)",
+			       w->name, w->restarts, w->why);
+			chatf("[%s] stopped %d times in a few minutes and is left off (the game's own windows are back). Turn it on again from the ... menu",
+			      w->name, w->restarts);
+			continue;
+		}
+		if (w->down_ms && now - w->down_ms < BACKOFF[w->restarts])
+			continue;
+		if (a && a->unloading)
+			continue; /* (its unload still pending: next frame) */
+		w->restarts++, w->total++;
+		xi_log("watchdog: starting %s again (restart %d, %d this session; it went down: %s)",
+		       w->name, w->restarts, w->total, w->why);
+		int ok;
+		if (a) {
+			xi_addon_reload(a); /* (g_depth is 0 here: now) */
+			ok = xi_addon_find(w->name) != NULL;
+		} else
+			ok = xi_addon_load(w->name, w->kind);
+		Addon *b = xi_addon_find(w->name);
+		if (ok && b && !b->dead) {
+			w->down = 0, w->up_ms = now;
+			chatf("[%s] restarted after an error (%s)", w->name,
+			      w->why);
+		} else
+			w->down_ms =
+				now; /* (failed to load: the next backoff) */
+	}
 }
 
 void xi_addon_error(Addon *a, const char *where, const char *msg)
@@ -497,6 +670,10 @@ void xi_addon_error(Addon *a, const char *where, const char *msg)
 		a->err_since = now;
 	a->err_last = now;
 	if (now - a->err_since >= 5000 && !a->unloading) {
+		char why[300];
+		snprintf(why, sizeof why, "kept failing: %s", a->err_text);
+		watch_down(a->name,
+			   why); /* (heal: a watched addon is started again) */
 		chatf("[%s] kept failing for 5 seconds; unloaded", a->name);
 		xi_addon_unload(a);
 	}
@@ -645,12 +822,15 @@ static int guarded_pcall(Addon *a, lua_State *L, int nargs, int nres,
 			 t_fault_sig, (void *)t_fault_addr);
 		a->dead = 1;
 		xi_log("%s: %s", a->name, msg);
-		chatf("[%s] crashed in native code and was stopped (the game carries on)",
-		      a->name);
+		xi_log("%s: its last host call: %s", a->name,
+		       t_last_call ? t_last_call : "(none noted)");
+		chatf("[%s] crashed in native code and was stopped (the game carries on). Type /addon reload %s to start it again",
+		      a->name, a->name);
 		t_guard = saved;
 		return -1;
 	}
 	t_guard = &jb;
+	t_last_call = NULL;
 	int r = lua_pcall(L, nargs, nres, errfunc);
 	t_guard = saved;
 	return r;
@@ -662,8 +842,10 @@ static int guarded_pcall(Addon *a, lua_State *L, int nargs, int nres,
 		a->dead = 1;
 		xi_log("%s: native fault %08lx: the addon is stopped", a->name,
 		       (unsigned long)t_fault_code);
-		chatf("[%s] crashed in native code and was stopped (the game carries on)",
-		      a->name);
+		xi_log("%s: its last host call: %s", a->name,
+		       t_last_call ? t_last_call : "(none noted)");
+		chatf("[%s] crashed in native code and was stopped (the game carries on). Tap Full UI in the ... menu, or type /addon reload %s, to start it again",
+		      a->name, a->name);
 		return -1;
 	}
 	t_guard = jb;
@@ -685,11 +867,67 @@ static int guarded_pcall(Addon *a, lua_State *L, int nargs, int nres,
 		a->dead = 1;
 		xi_log("%s: native fault %08x: the addon is stopped", a->name,
 		       GetExceptionCode());
-		chatf("[%s] crashed in native code and was stopped (the game carries on)",
-		      a->name);
+		xi_log("%s: its last host call: %s", a->name,
+		       t_last_call ? t_last_call : "(none noted)");
+		chatf("[%s] crashed in native code and was stopped (the game carries on). Tap Full UI in the ... menu, or type /addon reload %s, to start it again",
+		      a->name, a->name);
 		r = -1;
 	}
 	return r;
+#endif
+}
+
+/* (fullui-map hardening) fn(ctx) under the same crash guard as an addon's call, for a host call into the game's own
+ * code made outside any addon (the Map page's floor lookup at the frame's safe point): 0 it returned, 1 it faulted (the
+ * guest state put back as it was; the caller must not make that call again this session) */
+int xi_guard_real(void)
+{
+	return 1;
+} /* (heal) xi_guarded guards here (addons_none.c: it does not) */
+int xi_guarded(void (*fn)(void *ctx), void *ctx)
+{
+	GtSaved guest;
+	gt_save(&guest); /* (the guard itself: installed at startup, xi_addons_init) */
+#if !defined(_WIN32)
+	sigjmp_buf jb, *saved = t_guard;
+	guard_altstack();
+	if (sigsetjmp(jb, 1)) {
+		t_guard = saved;
+		gt_restore(&guest);
+		xi_log("guarded host call: native fault (signal %d at %p)",
+		       t_fault_sig, (void *)t_fault_addr);
+		return 1;
+	}
+	t_guard = &jb;
+	fn(ctx);
+	t_guard = saved;
+	return 0;
+#elif !defined(_MSC_VER)
+	void *jb[5], **saved = t_guard;
+	if (__builtin_setjmp(jb)) {
+		t_guard = saved;
+		gt_restore(&guest);
+		xi_log("guarded host call: native fault %08lx",
+		       (unsigned long)t_fault_code);
+		return 1;
+	}
+	t_guard = jb;
+	fn(ctx);
+	t_guard = saved;
+	return 0;
+#else
+	__try {
+		fn(ctx);
+	} __except ((GetExceptionCode() & 0xFFFFFF00u) == 0xE24C4A00u ||
+				    GetExceptionCode() == 0xE06D7363u ?
+			    EXCEPTION_CONTINUE_SEARCH :
+			    EXCEPTION_EXECUTE_HANDLER) {
+		gt_restore(&guest);
+		xi_log("guarded host call: native fault %08x",
+		       GetExceptionCode());
+		return 1;
+	}
+	return 0;
 #endif
 }
 
@@ -1092,6 +1330,10 @@ int xi_addon_load(const char *name, int kind)
 
 	/* xi.lua(native xi, addon info) returns the hooks. */
 	xi_lua_open(L, a);
+	lua_pushcfunction(
+		L,
+		l_watchdog); /* (heal) xi.watchdog: started again after a fault */
+	lua_setfield(L, -2, "watchdog");
 	lua_pushvalue(L, -1);
 	lua_setglobal(L, "xi");
 	lua_createtable(L, 0, 6);
@@ -1369,6 +1611,37 @@ void xi_listen(Addon *a, const char *name, int on)
 			(size_t)(--a->nlisten - i) * sizeof a->listen[0]);
 }
 
+/* One addon's handlers for an event (it listens for it). */
+static void raise_one(Addon *a, XiEvent *e)
+{
+	lua_State *L = a->L;
+	int top = lua_gettop(L);
+	if (!push_hook_key(a, &k_hook_raise))
+		return;
+	push_event(L, e);
+	lua_pushvalue(L, -1);
+	lua_insert(L, top + 1); /* the table kept under the call */
+	int drawing = !strcmp(e->name, "present");
+	if (drawing)
+		xi_gui_addon_begin();
+	int prof = xi_prof_active();
+	const XiEvent *outer = prof ? xi_prof_event(e) : NULL;
+	int ok = call(a, 1, 1, e->name);
+
+	if (prof)
+		xi_prof_event(outer);
+	if (drawing)
+		xi_gui_addon_end(a);
+	if (ok) {
+		if (lua_toboolean(L, -1))
+			e->handled = 1;
+		lua_pop(L, 1);
+		pull_event(L, top + 1, e);
+	}
+	if (!a->dead)
+		lua_settop(L, top);
+}
+
 void xi_raise_kind(XiEvent *e, int kind)
 {
 	if (!g_naddons)
@@ -1378,35 +1651,17 @@ void xi_raise_kind(XiEvent *e, int kind)
 		if (a->dead || a->unloading || (kind >= 0 && a->kind != kind) ||
 		    !listens(a, e->name))
 			continue;
-		lua_State *L = a->L;
-		int top = lua_gettop(L);
-
-		if (!push_hook_key(a, &k_hook_raise))
-			continue;
-		push_event(L, e);
-		lua_pushvalue(L, -1);
-		lua_insert(L, top + 1); /* the table kept under the call */
-		int drawing = !strcmp(e->name, "present");
-		if (drawing)
-			xi_gui_addon_begin();
-		int prof = xi_prof_active();
-		const XiEvent *outer = prof ? xi_prof_event(e) : NULL;
-		int ok = call(a, 1, 1, e->name);
-
-		if (prof)
-			xi_prof_event(outer);
-		if (drawing)
-			xi_gui_addon_end(a);
-		if (ok) {
-			if (lua_toboolean(L, -1))
-				e->handled = 1;
-			lua_pop(L, 1);
-			pull_event(L, top + 1, e);
-		}
-		if (!a->dead)
-			lua_settop(L, top);
+		raise_one(a, e);
 	}
 	process_unloads();
+}
+
+/* To one addon only (the touch panel's page: its owner). */
+void xi_raise_to(Addon *a, XiEvent *e)
+{
+	if (!a || a->dead || a->unloading || !listens(a, e->name))
+		return;
+	raise_one(a, e);
 }
 
 void xi_raise(XiEvent *e)
@@ -1499,6 +1754,7 @@ void addons_frame(void)
 	xi_cmd_frame();
 	xi_manage_frame();
 	xi_hooks_frame();
+	watchdog_frame(); /* (heal) a watched addon that went down, started again */
 	for (unsigned i = 0; i < g_naddons; ++i) {
 		Addon *a = g_addons[i];
 
@@ -1519,6 +1775,7 @@ void addons_frame(void)
 		xi_frame_draw("present");
 		xi_gui_gamepad();
 		xi_gui_end();
+		xi_panel_frame(); /* the touch panel's band (iOS portrait), its own ImGui frame */
 		xi_frame_draw("postrender");
 	}
 	xi_prof_frame_end();

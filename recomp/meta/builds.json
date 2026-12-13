@@ -1996,7 +1996,25 @@
         "frame_quit2": "0x10014a8f",
         "frame_view1": "0x100a5eb1",
         "frame_view2": "0x100a5e46",
-        "frame_view3": "0x100a66d8"
+        "frame_view3": "0x100a66d8",
+        "cam_min1": "0x1001c894",
+        "cam_min2": "0x1001f9c3",
+        "cam_min2b": "0x1001f9c9",
+        "cam_min3": "0x1001fd89",
+        "cam_min4": "0x1001fd9c",
+        "cam_min5": "0x1001fe04",
+        "cam_min6": "0x1001fe21",
+        "cam_min7": "0x1002043e",
+        "cam_max1": "0x1001f096",
+        "cam_max2": "0x1001f1fe",
+        "cam_max3": "0x1001f834",
+        "cam_max4": "0x1001f884",
+        "cam_max5": "0x1001f8da",
+        "cam_max6": "0x1001f922",
+        "cam_max7": "0x1001fd32",
+        "cam_max8": "0x1001fd45",
+        "cam_bmin": "0x100203f1",
+        "cam_bmax": "0x100203f9"
       },
       "wraps": {
         "config_set": "0x10194e00",
@@ -2428,7 +2446,18 @@
         "0x100c65bf",
         "0x100c6887",
         "0x100c6c69"
-      ]
+      ],
+      "fullui": {
+        "map_table": "0x103832b8",
+        "zone_ptr": "0x104e0f48",
+        "floor_fn": "0x101827a0",
+        "floor_this": "0x106330dc",
+        "chat_input": "0x00007e30",
+        "chat_text": "0x000006c4",
+        "chat_len": "0x00000888",
+        "chat_state": "0x0000f108",
+        "zone_ofs": "0x0003c400"
+      }
     },
     "2009-07-09": {
       "FFXiMain.dll": {
@@ -2650,7 +2679,25 @@
         "frame_quit2": "0x10014a8f",
         "frame_view1": "0x100a5fa1",
         "frame_view2": "0x100a5f36",
-        "frame_view3": "0x100a67c8"
+        "frame_view3": "0x100a67c8",
+        "cam_min1": "0x1001c894",
+        "cam_min2": "0x1001f9c3",
+        "cam_min2b": "0x1001f9c9",
+        "cam_min3": "0x1001fd89",
+        "cam_min4": "0x1001fd9c",
+        "cam_min5": "0x1001fe04",
+        "cam_min6": "0x1001fe21",
+        "cam_min7": "0x1002043e",
+        "cam_max1": "0x1001f096",
+        "cam_max2": "0x1001f1fe",
+        "cam_max3": "0x1001f834",
+        "cam_max4": "0x1001f884",
+        "cam_max5": "0x1001f8da",
+        "cam_max6": "0x1001f922",
+        "cam_max7": "0x1001fd32",
+        "cam_max8": "0x1001fd45",
+        "cam_bmin": "0x100203f1",
+        "cam_bmax": "0x100203f9"
       },
       "wraps": {
         "config_set": "0x10194ef0",
@@ -2923,6 +2970,17 @@
           "0x101689a7": "00000300",
           "0x1022c9c4": "023000fe"
         }
+      },
+      "fullui": {
+        "map_table": "0x103832b8",
+        "zone_ptr": "0x104e0f48",
+        "floor_fn": "0x10182890",
+        "floor_this": "0x106330dc",
+        "chat_input": "0x00007e30",
+        "chat_text": "0x000006c4",
+        "chat_len": "0x00000888",
+        "chat_state": "0x0000f108",
+        "zone_ofs": "0x0003c400"
       }
     }
   }

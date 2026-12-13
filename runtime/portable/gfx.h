@@ -789,6 +789,30 @@ void gfx_set_present_rect(int x, int y, int w, int h);
 /* iOS's Metal (platforms/ios/ios_main.c) and Android's overlay (platforms/android/android_overlay.c): a picture (RGBA8,
  * w x h, copied) drawn behind the present rectangle, filling the drawable; NULL for none (black). */
 void gfx_set_wallpaper(const uint8_t *rgba, int w, int h);
+/* iOS's Metal (host/addons/gui.cpp): the touch panel's band, a render target drawn opaque into this
+ * rectangle of the drawable (its pixels) after the game and before the touch controls; NULL none. */
+void gfx_set_panel(GfxTex *tex, int x, int y, int w, int h);
+/* iOS: the panel laid over the game with its alpha (landscape's fans: transparent where nothing is drawn) */
+void gfx_set_panel_see_through(int on);
+/* (hot-flap) the see-through panel's alpha, 0..1 (a game menu session's transition fading Full UI; 1 at rest) */
+void gfx_set_panel_alpha(float a);
+/* (visuals) Full UI's glass: rounded rects (drawable pixels, r the corner, a 0..1) where the picture under the panel shows
+ * blurred (sigma_px, drawable pixels), saturated and brightened, as iOS's material does. Set each frame before the
+ * present; n 0 draws none (and costs nothing). Metal on iOS; elsewhere kept and not drawn. */
+typedef struct GfxGlass {
+	float x, y, w, h, r, a;
+} GfxGlass;
+void gfx_set_glass(const GfxGlass *g, int n, float sigma_px, float saturate,
+		   float bright);
+/* macOS's Metal (host/bandwin.c): the CAMetalLayer of a window of its own the panel's target is
+ * presented into instead (gfx_set_panel's w x h, after the game's frame); NULL none. */
+void gfx_set_panel_window(void *layer);
+/* Metal, Full UI (host/modern.c): n parts of tex drawn over the band, each 8 floats - x, y, w, h in the
+ * surface's pixels (the phone's screen; the Mac's bands' window, bw x bh), then u, v, du, dv. keyed: only
+ * their light lettering (the band's tiles under it show through), else opaque. n 0 / NULL none. The
+ * texture must live until it is set again (the game's menu target). */
+void gfx_set_band_crops(GfxTex *tex, const float *quads, int n, int keyed,
+			int bw, int bh);
 /* iOS's Metal and Android's overlay (host/touch.c): the touch controls drawn over every frame, in the
  * drawable's pixels; copied, so the caller's array may change after. n 0 for none. */
 enum {
@@ -797,6 +821,34 @@ enum {
 	GFX_TOUCH_PILL, /* rounded, hw by hh, a label */
 	GFX_TOUCH_RING, /* a stick's base */
 	GFX_TOUCH_KNOB, /* a stick's knob */
+	GFX_TOUCH_INK, /* iOS: no body, the symbol or label alone, hw by hh (a button drawn on a disc); a soft glow pressed */
+	GFX_TOUCH_ART, /* iOS, the portrait pad: the picture sym (GFX_ART_*) filling hw by hh, brighter pressed; its
+                       * label on it (a pill) or under it (a gem), white outlined in black */
+	GFX_TOUCH_GLOW, /* iOS: a soft round light, hw its radius (a D-pad direction pressed) */
+	GFX_TOUCH_BAR, /* iOS: a flat bar hw by hh, gold (pressed: bright gold; sym 1: a pale mark) -- a hold's fill */
+	GFX_TOUCH_PANEL, /* (hot-strip) iOS: Full UI's dark glass panel hw by hh, its accent a hairline along the top, drawn
+                       * under the band as GFX_ART_BG is (the strip's backdrop with job pad skins off, fu_skins.h) */
+	GFX_TOUCH_STROKE, /* (hot-art) a stroked outline: a ring whose centre line is hw by hh (a capsule, min(hw, hh) round;
+                       * round where hw == hh), sym its width in hundredths of a pixel; white, the accent #0a84ff pressed
+                       * (the strip's buttons, fu_strip.h FU_STRIP_STROKE_*) */
+};
+/* GFX_TOUCH_ART's pictures: assets/crystal/<name>.png in the app (gfx_metal.m's art_names). Without one
+ * the shape is drawn as the plain kind it stands for. */
+enum {
+	GFX_ART_BG, /* behind the band and the pad: drawn before the band (gfx_set_panel) */
+	GFX_ART_PILL,
+	GFX_ART_PILL_LIT,
+	GFX_ART_DPAD,
+	GFX_ART_TRIANGLE,
+	GFX_ART_SQUARE,
+	GFX_ART_CIRCLE,
+	GFX_ART_CROSS, /* the gems; the label under them */
+	GFX_ART_STICK_L,
+	GFX_ART_STICK_R,
+	GFX_ART_PAD_COUNT, /* the pad's own set (a job's skin replaces these) */
+	GFX_ART_KRAKEN =
+		GFX_ART_PAD_COUNT, /* (hot-host) the Kraken button's emblem (touch.c); without it a "Touch" pill */
+	GFX_ART_COUNT,
 };
 enum {
 	GFX_SYM_NONE,
@@ -811,16 +863,45 @@ enum {
 	GFX_SYM_PAD, /* a gamepad: the controls' toggle */
 	GFX_SYM_LOCK,
 	GFX_SYM_UNLOCK, /* the layout locked, or being moved */
+	GFX_SYM_SIGNAL, /* the game server connection: four bars, `pressed` of them lit (0-4), no body */
+	GFX_SYM_DISC, /* iOS, on a RING: the portrait pad's D-pad disc, its four quarters marked */
+	GFX_SYM_DISC_FACE, /* the same for the face buttons: Confirm's quarter green, Cancel's red */
+	GFX_SYM_MYTHRIL, /* iOS, on a KNOB: blue glass in a silver rim (the crystal pad's sticks) */
+	/* Full UI's iOS pad (gfx_set_touch_ios), on an INK face button: SF Symbols-like glyphs */
+	GFX_SYM_CHECK,
+	GFX_SYM_XMARK,
+	GFX_SYM_MENU,
+	GFX_SYM_SCOPE,
+};
+/* Full UI's iOS pad (gfx_set_touch_ios): `pressed` carries bits there - GFX_PRESS_LIT a latched / active
+ * state (Run, Ctrl, a lit slot: a tinted fill), GFX_PRESS_FINGER a finger on it (lighter, pressed in);
+ * on the D-pad's disc (RING, GFX_SYM_DISC) the directions down, GFX_PRESS_UP...; on a face button
+ * (INK) its place in the diamond << 4 (1 north ... 4 east: its colour) */
+enum {
+	GFX_PRESS_LIT = 1,
+	GFX_PRESS_FINGER = 2,
+	GFX_PRESS_UP = 1,
+	GFX_PRESS_DOWN = 2,
+	GFX_PRESS_LEFT = 4,
+	GFX_PRESS_RIGHT = 8,
 };
 typedef struct GfxTouchShape {
 	float x, y, hw,
 		hh; /* the centre, and half the width and height (round: hw) */
 	int kind, sym, pressed;
 	float alpha; /* 0..1: the whole shape's */
-	char label[8]; /* PILL and BUTTON without a symbol */
+	char label[12]; /* PILL and BUTTON without a symbol (a macro's name: 8 characters) */
 } GfxTouchShape;
-#define GFX_TOUCH_MAX 24
+#define GFX_TOUCH_MAX \
+	64 /* a portrait phone's panel: the macro row, both sticks; (hot-art) the strip's strokes */
 void gfx_set_touch_shapes(const GfxTouchShape *shapes, int n);
+/* iOS's Metal: GFX_TOUCH_ART's picture art (GFX_ART_*), RGBA (straight alpha), copied; elsewhere nothing */
+void gfx_set_art(int art, const uint8_t *rgba, int w, int h);
+/* iOS's Metal: a job skin's colours for the touch controls drawn as shapes (menus' pills, buttons):
+ * glass top, glass bottom, rim, pressed rim as 12 floats 0-1; NULL the default (crystal) look */
+void gfx_set_touch_theme(const float *rgb12);
+void gfx_set_touch_ios(
+	int on); /* Full UI: the touch shapes in iOS's system look (gfx_metal) */
 /* Waits for the GPU (tests). */
 void gfx_finish(void);
 /* Tests: build each pipeline in place, before its first draw, and keep no pipeline cache file. */

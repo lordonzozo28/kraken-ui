@@ -40,6 +40,7 @@
 #include "addons.h"
 #include "host.h"
 #include "plat.h"
+#include "../modern.h"
 
 #if defined(FFXI_WRAP_PARSE_INPUT)
 extern GuestFn rt_wrap_parse_input;
@@ -254,6 +255,9 @@ static int g_writing; /* the host's own line: text_in sees it injected */
 static void game_write(int mode, const char *text)
 {
 	if (xi_headless) {
+		if (modern_fullui() >
+		    0) /* (Full UI's talk window, as text_in does in a game) */
+			modern_fullui_text(mode, text);
 		/*
 		 * In the harness, print what the chat log would show, after
 		 * text_in.
@@ -356,6 +360,13 @@ static int text_in(int mode, uint32_t text, int *mode_out, uint32_t *out)
 	static char line[2][2048];
 	static uint8_t mod[2][2048];
 	static int depth;
+	if (modern_fullui() > 0 &&
+	    depth == 0) /* Full UI: an NPC's line for its talk window */
+	{
+		char t[1024];
+		guest_str(text, t, sizeof t);
+		modern_fullui_text(mode, t);
+	}
 	if (!xi_addon_count() || depth >= 2)
 		return LINE_AS_IS;
 	int d = depth++;
@@ -451,6 +462,22 @@ static void wrap_chat_add(Guest *g)
 
 /* --- the chat input line -------------------------------------------------- */
 
+/* (patch day) the input line's offsets from meta/builds.json's "fullui" section (build.h): a build without all four
+ * (or one carry could not confirm) has no chat-line reads or writes at all, never another build's layout */
+#if defined(FFXI_FU_CHAT_INPUT) && defined(FFXI_FU_CHAT_TEXT) && \
+	defined(FFXI_FU_CHAT_LEN) && defined(FFXI_FU_CHAT_STATE)
+#define CHAT_INPUT FFXI_FU_CHAT_INPUT
+#define CHAT_TEXT FFXI_FU_CHAT_TEXT
+#define CHAT_LEN FFXI_FU_CHAT_LEN
+#define CHAT_STATE FFXI_FU_CHAT_STATE
+#define CHAT_KNOWN 1
+#else
+#define CHAT_INPUT 0u
+#define CHAT_TEXT 0u
+#define CHAT_LEN 0u
+#define CHAT_STATE 0u
+#define CHAT_KNOWN 0
+#endif
 /*
  * The chat manager, found by `mov ecx,[input]; push ..; push ebx; push ebx; mov
  * edx,[ecx]; ...` (+2). In the 2025-12-26 build the input line's object is at
@@ -460,6 +487,8 @@ static void wrap_chat_add(Guest *g)
 static uint32_t chat_manager(void)
 {
 	static uint32_t global;
+	if (!CHAT_KNOWN)
+		return 0;
 	if (!global) {
 		uint32_t text, size;
 		xi_image(NULL, NULL, &text, &size);
@@ -472,7 +501,10 @@ static uint32_t chat_manager(void)
 	if (global == 0xFFFFFFFFu || !xi_mapped(global, 4))
 		return 0;
 	uint32_t m = rd32(global);
-	return m && xi_mapped(m, 0xF110) ? m : 0;
+	return m && xi_mapped(m, CHAT_STATE + 8) &&
+			       xi_mapped(m + CHAT_INPUT, CHAT_LEN + 4) ?
+		       m :
+		       0;
 }
 
 int xi_chat_input(char *out, size_t n)
@@ -480,12 +512,12 @@ int xi_chat_input(char *out, size_t n)
 	uint32_t m = chat_manager();
 	if (!m || !n)
 		return n ? (out[0] = 0, 0) : 0;
-	uint32_t len = rd32(m + 0x7E30 + 0x888);
+	uint32_t len = rd32(m + CHAT_INPUT + CHAT_LEN);
 	if (len >= n)
 		len = (uint32_t)n - 1;
 	if (len > 0x100)
 		len = 0x100;
-	memcpy(out, GUEST_PTR(m + 0x7E30 + 0x6C4), len);
+	memcpy(out, GUEST_PTR(m + CHAT_INPUT + CHAT_TEXT), len);
 	out[len] = 0;
 	return (int)len;
 }
@@ -493,14 +525,22 @@ int xi_chat_input(char *out, size_t n)
 int xi_chat_input_open(void)
 {
 	uint32_t m = chat_manager();
-	return m ? rd32(m + 0xF108) != 1 : 0;
+	return m ? rd32(m + CHAT_STATE) != 1 : 0;
 }
 
 int xi_chat_typing(void)
 {
 	uint32_t m = chat_manager();
-	uint32_t state = m ? rd32(m + 0xF108) : 0;
+	uint32_t state = m ? rd32(m + CHAT_STATE) : 0;
 	return state == 4 || state == 5;
+}
+
+/* (typing lane) the input line's raw state for the log (1 closed, 3 idle, 4 / 5 typing as seen so far; -1 unreadable):
+ * the phone settles which state a game window's text field opens it in */
+int xi_chat_line_state(void)
+{
+	uint32_t m = chat_manager();
+	return m ? (int)rd32(m + CHAT_STATE) : -1;
 }
 
 void xi_chat_set_input(const char *text)
@@ -511,9 +551,9 @@ void xi_chat_set_input(const char *text)
 	size_t n = strlen(text);
 	if (n > 0xFF)
 		n = 0xFF;
-	memcpy(GUEST_PTR(m + 0x7E30 + 0x6C4), text, n);
-	wr8(m + 0x7E30 + 0x6C4 + (uint32_t)n, 0);
-	wr32(m + 0x7E30 + 0x888, (uint32_t)n);
+	memcpy(GUEST_PTR(m + CHAT_INPUT + CHAT_TEXT), text, n);
+	wr8(m + CHAT_INPUT + CHAT_TEXT + (uint32_t)n, 0);
+	wr32(m + CHAT_INPUT + CHAT_LEN, (uint32_t)n);
 }
 
 /* --- packets -------------------------------------------------------------- */
@@ -765,9 +805,9 @@ static void record_last(int outgoing, const uint8_t *buf, size_t size)
 
 static uint8_t g_pbuf[2][0x4000];
 
-static void (*g_taps[4])(
+static void (*g_taps[8])(
 	const uint8_t *p,
-	size_t n); /* addons_packet_tap's: cexi.c's, host64.c's */
+	size_t n); /* addons_packet_tap's: cexi.c's, host64.c's, touch.c's, lua_xi.c's (r17f3) */
 static unsigned g_ntaps;
 
 static void tap(const uint8_t *buf, size_t size)
@@ -858,8 +898,12 @@ void addons_packet_send(const uint8_t *p, size_t n)
 
 /* --- setup and frame ------------------------------------------------------ */
 
+void xi_data_packet_in(
+	const uint8_t *p,
+	size_t n); /* lua_xi.c (r17f3): the quest log and currencies the server sent */
 void xi_hooks_init(void)
 {
+	addons_packet_tap(xi_data_packet_in);
 #if defined(FFXI_WRAP_PARSE_INPUT)
 	rt_wrap_parse_input = wrap_parse_input;
 #endif

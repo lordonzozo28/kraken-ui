@@ -1,6 +1,7 @@
 /* KERNEL32 for 64-bit hosts, part 2 (R3.1): files and directories (through vfs), events,
  * mutexes, semaphores, waits and threads (through kobj), and time - the rest of what the
  * translated game called live in the R3.0 trace. Written against plat.h only. */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -373,6 +374,43 @@ static void trace_miss(const char *api, const char *path)
 		fprintf(stderr, "[trace] %s failed: %s\n", api, path);
 }
 
+/* the last macro file (mcr.dat, mcr1.dat ...) the game opened: the set it loads when the book or set
+ * changes, or writes when a macro is edited */
+static char g_mcr_path[1400];
+static int g_mcr_opens;
+static pthread_mutex_t g_mcr_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int lower(int c);
+static void note_macro_file(const char *host, uint32_t access)
+{
+	const char *base = strrchr(host, '/');
+	base = base ? base + 1 : host;
+	if (lower(base[0]) != 'm' || lower(base[1]) != 'c' ||
+	    lower(base[2]) != 'r')
+		return;
+	const char *p = base + 3;
+	while (*p >= '0' && *p <= '9')
+		++p;
+	if (p[0] != '.' || lower(p[1]) != 'd' || lower(p[2]) != 'a' ||
+	    lower(p[3]) != 't' || p[4])
+		return;
+	pthread_mutex_lock(&g_mcr_lock);
+	snprintf(g_mcr_path, sizeof g_mcr_path, "%s", host);
+	int n = ++g_mcr_opens;
+	pthread_mutex_unlock(&g_mcr_lock);
+	fprintf(stderr, "[k32] macro file %d: %s (%s)\n", n, base,
+		(access & GENERIC_WRITE) ? "write" : "read");
+}
+
+int k32_last_macro_file(char *out, size_t n)
+{
+	pthread_mutex_lock(&g_mcr_lock);
+	snprintf(out, n, "%s", g_mcr_path);
+	int k = g_mcr_opens;
+	pthread_mutex_unlock(&g_mcr_lock);
+	return k;
+}
+
 static void sh_CreateFileA(Guest *g)
 {
 	char host[1400];
@@ -447,6 +485,7 @@ static void sh_CreateFileA(Guest *g)
 	if (keep)
 		dat_keep(f, host);
 #endif
+	note_macro_file(host, access);
 	uint32_t h = k_new(K_FILE, f, file_close);
 	gt_set_error(existed ? ERROR_ALREADY_EXISTS : 0);
 	RET(h, 7);

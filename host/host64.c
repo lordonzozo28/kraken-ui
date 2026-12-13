@@ -136,13 +136,14 @@
 #include "addons/addons.h"
 #include "addons/game.h"
 #include "addons/host.h"
+#include "addons/res.h" /* the bar's UTF-8 to the game's Shift-JIS, and back */
 #if defined(_WIN32) || defined(__SWITCH__) || defined(XI_SAMPLER_POSIX)
 #include "sampler.h"
 #endif
 #include "../runtime/portable/winapi/thunk.h"
 #include "../runtime/portable/winapi/user32.h"
 #include "../runtime/portable/winapi/d3d8.h"
-#include "gfx.h"
+#include "../runtime/portable/gfx.h"
 #include "../runtime/portable/gfx/gfx_select.h"
 #include "../runtime/portable/gfx/gfx_queue.h" /* -DGFX_QUEUE: the calls go through the render queue */
 #include "../runtime/portable/winapi/dsound.h"
@@ -180,6 +181,23 @@ void codesets_frame(void); /* runtime/portable/codesets.c */
 #include "display_fit.h"
 void touch_frame(
 	int in_game); /* touch.c: the touch controls, each frame of the game */
+int touch_keyboard_requested(void); /* touch.c: the pad's Type was pressed */
+#ifdef FFXI_IOS
+#include "ios_compose.h" /* (round 17) Full UI's native compose bar */
+#include "fu_type.h" /* the compose bar's life (fu_bar_frame) and Send's command */
+void xi_chat_queue(
+	int mode,
+	const char *
+		line); /* addons/hooks.c: the queue of /ma and /item (r17f1c Send) */
+/* (r17m) the one place the iOS bar's text goes into the game (the command queue, the game's own input line): UTF-8 as
+ * the game's Shift-JIS (res.c), a character it has no code for (an emoji) as '?', never raw UTF-8. ASCII is unchanged. */
+static const char *fu_to_game(const char *u, char *buf, size_t cap)
+{
+	res_sjis_from_utf8(u, buf, cap);
+	return buf;
+}
+void touch_key_tap(int scancode, int shift); /* touch.c */
+#endif
 #elif defined(__SWITCH__)
 #include <SDL3/SDL.h> /* the chat line's keyboard */
 #endif
@@ -1726,6 +1744,194 @@ static void chat_keyboard(void)
 	if (!watching)
 		watching = SDL_AddEventWatch(chat_tap, NULL);
 	int taps = SDL_SetAtomicInt(&g_chat_taps, 0);
+	int asked =
+		touch_keyboard_requested(); /* the pad's Type: the keyboard with the chat line */
+#ifdef FFXI_IOS
+	/* (round 17) Full UI floating: iOS's own text field on a bar riding the system keyboard (ios_compose.m), never
+     * SDL's hidden one; the picture is not resized (touch.c).
+     * (r17f1c, Onzozo: "the keyboard keeps going away") The bar no longer waits on the game's chat line (on the phone the
+     * line never opened under it, and the bar was put away 2.5 s on). It is up from Type (touch.c shows it at once,
+     * no Space) until the player puts it away (fu_bar_frame: Cancel, a swipe down, a tap on the picture after 300 ms,
+     * Full UI off, the app to the background, Type again); every dismissal logged with its reason. Send runs the line
+     * through the command queue the addons use for /ma and /item (xi_chat_queue -> the game's parse_input): "/" lines
+     * as they are, plain text as "/s text"; the field keeps the channel and the keyboard stays up. */
+	if ((modern_fullui_floating() && ios_compose_enabled()) ||
+	    ios_compose_active()) {
+		static FuBar bar;
+		static int line_was, by_line, pull, look_seen = -1,
+						    mode_sent = -1;
+		static char bar_text
+			[512]; /* the field's text as last posted (an edit or Send) */
+		if (SDL_TextInputActive(win))
+			SDL_StopTextInput(win);
+		unsigned long long now = (unsigned long long)SDL_GetTicks();
+		int nactive = ios_compose_active();
+		if (nactive && !bar.up)
+			fu_bar_up(&bar, now),
+				fprintf(stderr,
+					"[compose] %llu ms: the bar up (held until put away)\n",
+					now);
+		/* (typing lane) line mode: the game's own input line open (a window's text field, or a hardware keyboard's chat
+         * line) - the bar is its keyboard. Opened: the bar comes up for it (or takes its text); closed: a bar that was up
+         * for it goes away. Nothing in line mode ever reaches the command queue (fu_compose_route). */
+		int typing = xi_chat_typing(),
+		    purpose = modern_fullui_compose_purpose(), ev = 0;
+		if (typing && !line_was) {
+			char line[300];
+			xi_chat_input(line, sizeof line);
+			int act = fu_line_open_action(bar.up, purpose,
+						      (int)strlen(bar_text));
+			if (purpose ==
+			    FU_PURPOSE_CHAT) /* a window's field (or a hardware keyboard's line): dressed as one */
+				modern_fullui_compose_purpose_set(
+					purpose = FU_PURPOSE_LINE),
+					modern_fullui_compose_look_set("Text",
+								       "");
+			if (act == FU_LINE_OPEN_SHOW)
+				ios_compose_show(win, 1, line),
+					fu_bar_up(&bar, now),
+					nactive = 1, by_line = 1,
+					snprintf(bar_text, sizeof bar_text,
+						 "%s", line);
+			else if (act == FU_LINE_OPEN_BAR_TO_LINE)
+				xi_chat_set_input(bar_text);
+			else
+				ios_compose_set_text(line),
+					snprintf(bar_text, sizeof bar_text,
+						 "%s", line);
+			fprintf(stderr,
+				"[compose] %llu ms: the game's input line open (state %d, purpose %d, %d characters): %s\n",
+				now, xi_chat_line_state(), purpose, (int)strlen(line),
+				act == FU_LINE_OPEN_SHOW ?
+					"the bar up for it" :
+				act == FU_LINE_OPEN_BAR_TO_LINE ?
+					"the bar's text copied in" :
+					"its text in the bar");
+		} else if (!typing && line_was) {
+			fprintf(stderr,
+				"[compose] %llu ms: the game's input line closed (state %d)\n",
+				now, xi_chat_line_state());
+			if (fu_line_close_dismiss(bar.up, by_line, purpose))
+				ev |= FU_EV_LINE_CLOSED;
+			else if (bar.up && purpose == FU_PURPOSE_CHAT)
+				ios_compose_set_text(""),
+					bar_text[0] =
+						0; /* back on the command queue: the window's text gone from the bar */
+			by_line = 0;
+		}
+		line_was = typing;
+		int line_mode = fu_line_mode(purpose, typing);
+		/* the bar dressed for what it is open for, once per change */
+		char label[32], hint[64];
+		int look = modern_fullui_compose_look(label, sizeof label, hint,
+						      sizeof hint);
+		if (look != look_seen || purpose != mode_sent)
+			ios_compose_mode(purpose, purpose ? label : "",
+					 purpose ? hint : ""),
+				look_seen = look, mode_sent = purpose;
+		char t[512];
+		int k = 0, sh = 0, a = ios_compose_take(t, sizeof t, &k, &sh);
+		if (a == IOS_COMPOSE_EDIT || a == IOS_COMPOSE_KEY ||
+		    a == IOS_COMPOSE_SEND)
+			snprintf(bar_text, sizeof bar_text, "%s", t);
+		char tg[512];
+		if (a == IOS_COMPOSE_EDIT && line_mode)
+			xi_chat_set_input(fu_to_game(
+				t, tg,
+				sizeof tg)); /* the window's field shows each letter as it is typed */
+		else if (a == IOS_COMPOSE_KEY && line_mode)
+			xi_chat_set_input(fu_to_game(t, tg, sizeof tg)),
+				touch_key_tap(k, sh),
+				pull = 6; /* Tab (names), the history: the game's answer read back */
+		if (a == IOS_COMPOSE_SEND) {
+			char cmd[512], keep[128];
+			int route = fu_compose_route(purpose, typing, t, cmd,
+						     sizeof cmd);
+			char gm[512];
+			if (route ==
+			    FU_ROUTE_LINE) /* (typing lane) the game's own line: its text, then its Enter (the window takes it) */
+			{
+				xi_chat_set_input(
+					fu_to_game(cmd, gm, sizeof gm));
+				touch_key_tap(SDL_SCANCODE_RETURN, 0);
+				fprintf(stderr,
+					"[compose] %llu ms: into the game's input line (%d characters, state %d), then its Enter; nothing sent\n",
+					now, (int)strlen(cmd),
+					xi_chat_line_state());
+			} else if (route ==
+				   FU_ROUTE_FIELD) /* (r17g) a field's text: to Full UI's Lua only, never the command queue */
+			{
+				modern_fullui_compose_give(t);
+				ios_compose_set_text(""), bar_text[0] = 0;
+				fprintf(stderr,
+					"[compose] %llu ms: a field's text (%d characters) handed to Full UI%s, not sent\n",
+					now, (int)strlen(t),
+					purpose == FU_PURPOSE_LINE ?
+						" (the window's line is not open)" :
+						"");
+			} else if (route == FU_ROUTE_QUEUE) {
+				xi_chat_queue(1,
+					      fu_to_game(cmd, gm, sizeof gm));
+				fu_compose_keep(t, keep, sizeof keep);
+				ios_compose_set_text(keep),
+					snprintf(bar_text, sizeof bar_text,
+						 "%s", keep);
+				fprintf(stderr,
+					"[compose] %llu ms: sent through the command queue (%d characters); the field kept %d, the bar up\n",
+					now, (int)strlen(cmd), (int)strlen(keep));
+			} else
+				fprintf(stderr,
+					"[compose] %llu ms: Send with nothing to say (%d characters): left as it is\n",
+					now, (int)strlen(t));
+		} else if (a == IOS_COMPOSE_CANCEL)
+			ev |= FU_EV_CANCEL;
+		else if (a == IOS_COMPOSE_AWAY)
+			ev |= FU_EV_SWIPE;
+		else if (a == IOS_COMPOSE_BACKGROUND)
+			ev |= FU_EV_BACKGROUND;
+		if (modern_fullui_compose_close_take() &&
+		    bar.up) /* (fullui-tray) Lua's search ran its hit: the bar away, as Cancel */
+			ev |= FU_EV_CANCEL,
+				fprintf(stderr,
+					"[compose] %llu ms: put away by Full UI (a search ran its hit)\n",
+					now);
+		if (pull && !--pull && line_mode) {
+			char line[300], u8[900];
+			xi_chat_input(line, sizeof line);
+			res_utf8(
+				line, (size_t)-1, u8, sizeof u8,
+				0); /* (r17m) the game's Shift-JIS as UTF-8 for the bar */
+			ios_compose_set_text(u8),
+				snprintf(bar_text, sizeof bar_text, "%s", u8);
+		}
+		(void)taps; /* (r17f2) a tap above the keyboard is the game's or Full UI's: the bar stays */
+		if (asked == 2)
+			ev |= FU_EV_TYPE_AGAIN;
+		else if (asked == 1 && !nactive)
+			ios_compose_show(win, 1, ""), fu_bar_up(&bar, now);
+		int r = fu_bar_frame(
+			&bar, modern_fullui_floating() && ios_compose_enabled(),
+			ev, now);
+		if (r) {
+			fprintf(stderr, "[compose] %llu ms: dismissed by %s\n",
+				now, fu_bar_reason(r));
+			if (fu_line_escape_on_dismiss(r, line_mode))
+				touch_key_tap(SDL_SCANCODE_ESCAPE, 0),
+					fprintf(stderr,
+						"[compose] %llu ms: the game's input line closed with it (Escape)\n",
+						now);
+			ios_compose_show(win, 0, NULL);
+			modern_fullui_compose_purpose_set(
+				FU_PURPOSE_CHAT); /* (r17g) the next bar is the chat's unless Lua says */
+			bar_text[0] = 0, by_line = 0;
+		}
+		/* (fullui-tray) a field's bar as typed, for the search's live results (never the command queue: Lua only reads it) */
+		modern_fullui_compose_live_set(
+			bar_text, bar.up && modern_fullui_compose_purpose() ==
+						    FU_PURPOSE_FIELD);
+		return;
+	}
+#endif
 	int active = SDL_TextInputActive(win) ? 1 : 0;
 	if (active !=
 	    set) /* put away or brought back without us (iPad's key, Return) */
@@ -1736,6 +1942,8 @@ static void chat_keyboard(void)
 		want = now; /* the line opened (shown) or closed (away) */
 	else if (typing && (taps & 1))
 		want = !active;
+	if (asked)
+		want = asked == 1;
 	if (want == active)
 		return;
 	set = want;
@@ -1749,6 +1957,22 @@ static void chat_keyboard(void)
 		if (SDL_GetWindowSafeArea(win, &safe)) {
 			line = (SDL_Rect){ safe.x, safe.y + safe.h - 32, safe.w,
 					   32 + 12 };
+			int ww = 0, wh = 0;
+			SDL_GetWindowSize(win, &ww, &wh);
+			float top = display_fit_panel_top(
+				ww, wh,
+				(float)safe
+					.y); /* split: the line at the game's foot */
+			if (top > 0.0f)
+				line = (SDL_Rect){ safe.x, (int)top - 32,
+						   safe.w, 32 + 12 };
+			/* (round 14) Full UI floating: the compose bar is ours, laid out over the keyboard's top by touch.c
+             * (layout_float_typing, the picture shortened above it). SDL must not also slide the view up for the
+             * game's line: set while the keyboard was down, the line sat at the pad's top, under where the
+             * keyboard came, and SDL's slide moved the shortened picture and the bar off the top (a black band,
+             * no bar: the device at 5:08 on 7 Dec). The area at the window's top is never covered. */
+			if (modern_fullui_floating())
+				line = (SDL_Rect){ safe.x, safe.y, safe.w, 1 };
 			SDL_SetTextInputArea(win, &line, 0);
 		}
 		SDL_PropertiesID p = SDL_CreateProperties();
@@ -1891,6 +2115,63 @@ static uint8_t *vicons_read(const char *rel, size_t *size)
 	return plat_read_file(path, size);
 }
 
+/* (r17m) the host log (host64.log): it grew without end (12 MB on the phone on 2026-12-09, [net] lines mostly), and each
+ * start wrote over the last run's. Now the last run's log is kept as host64.log.1 at start (host_log_start, from
+ * ios_main.c and the Mac app's start below), and while running, at HOST_LOG_CAP the file in use becomes host64.log.1
+ * and a new host64.log takes stderr (and stdout when it went there): dup2 swaps the descriptor under every thread at
+ * once, so no line is lost and logging never stops. Two files at most: 2 x HOST_LOG_CAP. */
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define HOST_LOG_CAP (16L * 1024 * 1024)
+static char g_host_log[1100];
+void host_log_start(const char *path)
+{
+	struct stat st;
+	char old[1110];
+	snprintf(g_host_log, sizeof g_host_log, "%s", path ? path : "");
+	snprintf(old, sizeof old, "%s.1", g_host_log);
+	if (g_host_log[0] && stat(g_host_log, &st) == 0 && st.st_size > 0)
+		rename(g_host_log, old); /* (the last run's, kept) */
+}
+static void host_log_frame(void)
+{
+	static unsigned n;
+	struct stat err, out;
+	if (!g_host_log[0] || ++n % 300) /* (every 300 frames: a few seconds) */
+		return;
+	if (fstat(2, &err) != 0 || err.st_size < HOST_LOG_CAP)
+		return;
+	char old[1110];
+	snprintf(old, sizeof old, "%s.1", g_host_log);
+	int to_out = fstat(1, &out) == 0 && out.st_dev == err.st_dev &&
+		     out.st_ino == err.st_ino;
+	fflush(stdout), fflush(stderr);
+	if (rename(g_host_log, old) != 0)
+		return;
+	int fd =
+		open(g_host_log, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+	if (fd < 0)
+		return; /* (still writing to host64.log.1: nothing lost) */
+	dup2(fd, 2);
+	if (to_out)
+		dup2(fd, 1);
+	close(fd);
+	fprintf(stderr,
+		"[log] host64.log reached %ld bytes: it is host64.log.1 now, this one goes on\n",
+		(long)err.st_size);
+}
+#else
+void host_log_start(const char *path)
+{
+	(void)path;
+}
+static void host_log_frame(void)
+{
+}
+#endif
+
 #ifdef FFXI_WII
 /* The levers: FFXI_LEVERS, FFXI_LEVER_AB. After everything they drive. */
 #include "levers.inc"
@@ -1941,6 +2222,7 @@ static void present_hook(void)
 	gfx_cpu_enter(GFX_CPU_HOOK_MODERN);
 	modern_frame();
 	gfx_cpu_leave(GFX_CPU_HOOK_MODERN);
+	host_log_frame();
 	cexi_frame();
 	shadow_focus();
 	if (g_addons_on) {
@@ -2369,6 +2651,7 @@ int main(int argc, char **argv)
 		if (pref) {
 			char log[1100];
 			snprintf(log, sizeof log, "%shost64.log", pref);
+			host_log_start(log); /* the last run's log kept as host64.log.1 */
 			if (freopen(log, "w", stderr))
 				setvbuf(stderr, NULL, _IOLBF, 0);
 			struct stat out;
@@ -3198,6 +3481,10 @@ int main(int argc, char **argv)
 				where ? where : ".", host_game,	 dats, ndats,
 				fps_field,	     fps_request
 			};
+#if defined(__APPLE__) && !defined(FFXI_IOS)
+			extern void bandwin_init(void);
+			bandwin_init(); /* the bands' window beside the game's (host/bandwin.c) */
+#endif
 			addons_init(&as);
 			modern_set_addons(addons_menu());
 			g_addons_on = 1;

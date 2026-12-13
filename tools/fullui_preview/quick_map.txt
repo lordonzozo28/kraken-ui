@@ -1,0 +1,47 @@
+# quick_map.txt: suite.sh --quick. A changed file (its name, a Lua pattern) -> the run.lua states (ONLY pattern) whose
+# tap test it needs. Every check_*.lua and band_equal always run; a file matched by no line runs the whole tap test.
+# A line "file  -" needs no tap states. Themes (xi_ui_theme*, xi_ui_ios's tokens) run all three; otherwise dark only.
+xi_ui_targeting      ^v20/tg_
+xi_ui_follow         ^v20/tg_
+xi_ui_actions        ^v20/tg_
+xi_ui_map            mappage
+xi_ui_gearbuilder    /gb_
+xi_gb                /gb_
+xi_ui_mode           -
+xi_strip             -
+xi_ui_trusts         -
+xi_ui_detail         -
+xi_ui_roe            -
+xi_pg_roe            ^roe/
+xi_action            -
+xi_ui_roelive        ^roe/
+xi_ui_roetrack       ^roe/
+xi_pg_roe_dat        ^roe/
+xi_pg_roe_names      -
+check_perf           -
+check_images         -
+xi_ui_gmguard        ^v21/gm_
+xi_ui_edge           ^v20/tg_
+check_targets_edge   -
+# (curate) the Curated preset: its registry and its check (check_curated: the Menu's routes, the round trip)
+xi_ui_parts          menu
+check_curated        -
+# (hotfix bar) Curated's bottom bar: its states (scenarios_targeting tg_bar_*) and check_curated
+xi_ui_bar            tg_bar
+# (hotfix) the seven situations: whole bar slots, the cluster off the bars, the Treasure page owns the edge, town picks
+check_scen           -
+# (hotfix fix2) one owner per window, the world taps (the mouse hook), the bar's moves by zone: check_playermo
+xi_ui_worldtap       -
+check_playermo       -
+check_phone1412        -
+xi_ui_keep           -
+# (hot-range) check_range.lua covers it: the game's main menu (open_game_menu), the Menu card above the bar
+xi_ui_menu           menu
+# (hot-gate) the phone reality: five states from the phone's own log and Onzozo's saved settings (phone_states.lua, fixtures/)
+check_phone          -
+phone_states         -
+# (hot-stacks) the stacks on the bottom-left baseline, one row an action's statuses, floats on the chat side, the tray
+# between the pad halves, the dead target's plate, the lone fold chip: check_stacks (always run) and the stacks' states
+xi_ui_log            v21/stacks_
+xi_ui_lootfloat      v21/stacks_
+check_stacks         -
