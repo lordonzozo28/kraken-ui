@@ -1,3 +1,7 @@
+> **This is Kraken UI**, a touch layer for XI on Anything on iPhone and iPad: three play modes, one menu, bands and an on-screen pad. Start with the [Kraken UI README](kraken-ui/README.md).
+>
+> Kraken UI is free, with nothing held back. If you'd like to say thanks: [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Kraken%20UI-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/lordonzozo)
+
 <a href="https://discord.gg/4vUKPgyvEp"><img src="docs/images/discord_banner_watercolor.webp" alt="XI on Anything: join the community on Discord"></a>
 
 # XI on Anything
