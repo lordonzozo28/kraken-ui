@@ -69,4 +69,4 @@ Square Enix.
 
 Kraken UI is free and stays free. Every feature is in this repository, and nothing is paywalled or
 held back for supporters. If it makes the game better for you, you can leave a tip on
-Ko-fi or GitHub Sponsors (links coming).
+[Ko-fi](https://ko-fi.com/lordonzozo). Tips are thanks, not payment: they buy nothing extra.
