@@ -34,6 +34,28 @@ Touch the screen and it comes back. Connecting a controller never switches modes
 Typed commands do the same things: `/ui` lists the modes, `/ui touch`, `/ui pad` and `/ui game`
 switch, and `/ui menu` opens the menu.
 
+## Base band: every job, no setup
+
+`baseband` is one band that works for every job. On login and on every job change it reads from the
+game what you can do right now and lays it out in pages you swipe through:
+
+- **WS**: the weapon in hand's weapon skills, best first. They turn gold at 1000 TP, and the ones that
+  would close the skillchain on your target glow and name what they make.
+- **ABILITY**: your job abilities at your main and sub levels. SP abilities take two presses.
+- **PET, PACTS, READY, ROLLS, DANCE, RUNES, ARTS**: when your jobs have them.
+- **SKY**: elemental nukes as one field. Drag to pick the element and tier, tap CAST.
+- **HEAL, BUFF, DEBUFF, DARK, DIVINE, AVATAR, NINJUTSU, SONGS, BLUE, INDI, GEO**: your spells by kind,
+  the two best tiers of each.
+
+A mage opens on its main magic, everyone else on WS. Burst nodules rise when your main or sub job can
+burst the chain. There are no lists to fill in and no gear profile to write: a new level, spell or
+weapon changes the band by itself. If you use LuAshitacast, your profile still swaps as you act.
+
+It draws in the Kraken UI band on iPhone, iPad, Mac and Android, and as a window in Ashita on PC.
+Load it with `/addon load baseband` (or add that line to `scripts/default.txt`). `/band` lists the
+pages; `/band hide BUFF`, `/band cols 5` and `/band off BLM` (to use another band for a job) are there
+too.
+
 ## Install
 
 1. Build and install the app from this fork (see [docs/building.md](../docs/building.md) and
@@ -59,8 +81,8 @@ is needed. A few checks also read your game install.
 ## Credits and licence
 
 MIT, the same as XI on Anything (see [LICENSE](../LICENSE)). Some data tables are adapted from other
-projects and keep their own notices: Superwarp (BSD), Windower's augment data (BSD) and atom0s's
-XiPackets.
+projects and keep their own notices: Superwarp (BSD), Windower's augment data (BSD), Windower's
+SkillChains data (BSD) and atom0s's XiPackets.
 
 FINAL FANTASY XI is a trademark of Square Enix. This project is not affiliated with or endorsed by
 Square Enix.

@@ -1,5 +1,5 @@
 --[[
-  xi_band -- the tile and page layer of Rinna's phone bands (addons/libs/xi_band.lua), used by
+  xi_band -- the tile and page layer of the phone bands (addons/libs/xi_band.lua), used by
   ninband, pupband, bstband and jobband (each band loads its own instance). Built on the xi
   library set:
     xi_util         game reads, resources, chat, haptics       xi_actions  0x028 parser, cast lock
@@ -998,6 +998,7 @@ function K.draw_band(w, h, st, pages, o)
         local dx = 0;
         local held = imgui.IsMouseDown(0);
         if (held or imgui.IsMouseReleased(0)) then dx = v2(imgui.GetMouseDragDelta(0, 0)); end
+        if (K.filter_dx ~= nil) then dx = K.filter_dx(dx) or dx; end   -- a page that takes drags (xi_skygrid) keeps them from the swipe
         P.swiping = math.abs(dx) > 22;
         local span = w + 12;
         -- A skillchain never takes the band over: the page stays, every tile stays live, and the
