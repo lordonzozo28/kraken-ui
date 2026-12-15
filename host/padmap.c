@@ -174,6 +174,9 @@ int padmap_get(int c)
  * The Xbox, web and Switch SDL ports (sdl_uwp.c, sdl_web.c, sdl_nx.c)
  * have no joystick to map, so there is nothing to record.
  */
+#ifdef __ANDROID__
+static void thor_defaults_init(void);
+#endif
 #if defined(FFXI_UWP) || defined(__SWITCH__) || defined(__EMSCRIPTEN__)
 void padmap_init(const char *data_dir)
 {
@@ -386,7 +389,89 @@ void padmap_init(const char *data_dir)
 	if (added > 0)
 		fprintf(stderr, "[padmap] %d mapping(s) from %s\n", added,
 			g_path);
+#ifdef __ANDROID__
+	thor_defaults_init();
+#endif
 }
+
+#ifdef __ANDROID__
+/* The AYN Thor's own pad ("Odin Controller") is labelled as Nintendo's: by default its bottom button
+ * (B) is the one that confirms, the right one (A) cancels, and X and Y are swapped to match, as the
+ * buttons sit on an Xbox pad. A mapping of its own in gamepads.txt (Config > Controller) wins. */
+static int has_own_mapping(SDL_JoystickID id)
+{
+	char guid[64];
+	SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof guid);
+	size_t n = 0;
+	char *text = g_path[0] ? (char *)SDL_LoadFile(g_path, &n) : NULL;
+	int own = text && strstr(text, guid) != NULL;
+	SDL_free(text);
+	return own;
+}
+
+static void thor_defaults(SDL_JoystickID id)
+{
+	const char *name = SDL_GetGamepadNameForID(id);
+	static char done[64]; /* SDL keeps a mapping by GUID: swapped once */
+	char guid[64];
+	SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof guid);
+	if (!name || !strstr(name, "Odin") || !strcmp(done, guid) ||
+	    has_own_mapping(id))
+		return;
+	SDL_strlcpy(done, guid, sizeof done);
+	char *m = SDL_GetGamepadMappingForID(id);
+	if (!m)
+		return;
+	char out[1024];
+	size_t o = 0;
+	int field = 0;
+	for (const char *p = m; *p && o + 4 < sizeof out;) {
+		const char *end = strchr(p, ',');
+		size_t len = end ? (size_t)(end - p) : strlen(p);
+		/* fields after the GUID and the name: a:, b:, x:, y: renamed */
+		if (field >= 2 && len > 2 && p[1] == ':' &&
+		    (p[0] == 'a' || p[0] == 'b' || p[0] == 'x' || p[0] == 'y')) {
+			out[o++] = p[0] == 'a' ? 'b' :
+				   p[0] == 'b' ? 'a' :
+				   p[0] == 'x' ? 'y' :
+						 'x';
+			p++, len--;
+		}
+		if (o + len + 2 >= sizeof out)
+			break;
+		memcpy(out + o, p, len), o += len;
+		if (!end)
+			break;
+		out[o++] = ',', p = end + 1, ++field;
+	}
+	out[o] = 0;
+	SDL_free(m);
+	fprintf(stderr, "[padmap] %s: bottom confirms, right cancels, X and Y swapped (%d)\n",
+		name, SDL_AddGamepadMapping(out));
+}
+
+static bool SDLCALL thor_watch(void *u, SDL_Event *e)
+{
+	(void)u;
+	if (e->type == SDL_EVENT_GAMEPAD_ADDED)
+		thor_defaults(e->gdevice.which);
+	return true;
+}
+
+static void thor_defaults_init(void)
+{
+	static int done;
+	if (done)
+		return;
+	done = 1;
+	int n = 0;
+	SDL_JoystickID *ids = SDL_GetGamepads(&n);
+	for (int i = 0; i < n; ++i)
+		thor_defaults(ids[i]);
+	SDL_free(ids);
+	SDL_AddEventWatch(thor_watch, NULL);
+}
+#endif
 
 /* ---- the controller ---- */
 

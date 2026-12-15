@@ -198,6 +198,23 @@ static float g_density = 1.0f; /* the window's pixels a point */
 static float g_scale =
 	1.0f; /* window units per point (Android: density, iOS: 1) */
 static float g_stick_x, g_stick_y; /* the stick's resting place */
+#ifdef __ANDROID__
+/*
+ * A second screen below the game's (the AYN Thor's): the pad drawn there
+ * (GameActivity's PadScreen), the game alone on the top one. The layout runs
+ * as on a tall portrait window: the top screen's points, then the pad screen
+ * scaled to the same width below them. top is the top screen's height in
+ * points, k the pad screen's pixels a point.
+ */
+static struct {
+	SDL_AtomicInt w, h; /* the pad screen's pixels, 0 when there is none */
+	int on;
+	float top, k;
+} g_dual;
+#define PAD_TOUCH ((SDL_TouchID)0x58490002)
+#else
+static const struct { int on; } g_dual;
+#endif
 static float g_stick_r = STICK; /* its radius: a portrait panel's is smaller */
 static int
 	g_rstick; /* portrait: a right stick drawn for the camera, at g_rstick_x/y */
@@ -645,6 +662,15 @@ static int window_points(SDL_Window *win, int *w, int *h)
 #endif
 	*w = (int)lroundf((float)cw / g_scale),
 	*h = (int)lroundf((float)ch / g_scale);
+#ifdef __ANDROID__
+	int pw = SDL_GetAtomicInt(&g_dual.w), ph = SDL_GetAtomicInt(&g_dual.h);
+	g_dual.on = pw > 0 && ph > 0 && *w > *h;
+	if (g_dual.on) {
+		g_dual.top = (float)*h;
+		g_dual.k = (float)pw / (float)*w;
+		*h += (int)lroundf((float)ph / g_dual.k);
+	}
+#endif
 	return 1;
 }
 
@@ -1239,16 +1265,6 @@ static int fan_button(int d, float x, float y)
 		.sdl;
 }
 
-static Uint32 SDLCALL fan_release(void *data, SDL_TimerID timer,
-				  Uint32 interval)
-{
-	(void)timer, (void)interval;
-	int b = (int)(intptr_t)data;
-	SDL_LockMutex(g_lock);
-	g_down[b] = 0, want_button(b, false);
-	SDL_UnlockMutex(g_lock);
-	return 0;
-}
 
 /* Landscape (Onzozo's mockup L5, drawn for the Duo's cover screen on its side, 678 by 466 points; any
  * other size scaled to it): the game edge to edge; the D-pad and the face disc low at the sides, the
@@ -1458,7 +1474,26 @@ static void layout_strip(int w, int h, float sx, float sw)
 			g_ctl[i].pop = 1;
 	}
 }
+#else
+#define g_float 0
+static int fan_hit(float x, float y)
+{
+	(void)x, (void)y;
+	return 0;
+}
 #endif
+
+/* A tapped button lets go after a short hold, so the game sees the press. */
+static Uint32 SDLCALL fan_release(void *data, SDL_TimerID timer,
+				  Uint32 interval)
+{
+	(void)timer, (void)interval;
+	int b = (int)(intptr_t)data;
+	SDL_LockMutex(g_lock);
+	g_down[b] = 0, want_button(b, false);
+	SDL_UnlockMutex(g_lock);
+	return 0;
+}
 
 /* g_float (above layout_fan): Full UI's floating layout is up (layout_float): the band's rect is the picture's, not a band */
 #ifdef FFXI_IOS
@@ -1678,7 +1713,13 @@ static void layout(SDL_Window *win, int controls)
 {
 	layout_body(win, controls);
 	layout_kraken(win, controls);
-	display_fit_set_strip(g_strip ? g_sl.h : 0.0f);
+	display_fit_set_strip(g_strip && !g_dual.on ? g_sl.h : 0.0f);
+}
+
+/* display_fit.c: a second screen has the bands (the game's screen is the picture alone, edge to edge) */
+int touch_dual_on(void)
+{
+	return g_dual.on;
 }
 
 static void layout_body(SDL_Window *win, int controls)
@@ -1689,6 +1730,11 @@ static void layout_body(SDL_Window *win, int controls)
 	if (!window_points(win, &w, &h) || !SDL_GetWindowSafeArea(win, &safe))
 		return;
 	g_density = (float)pw / (float)w;
+#ifdef __ANDROID__
+	if (g_dual.on)
+		safe = (SDL_Rect){ 0, 0, (int)((float)w * g_scale),
+				   (int)((float)h * g_scale) };
+#endif
 #ifdef FFXI_IOS
 	ios_hinge_watch(win); /* once */
 #endif
@@ -1722,6 +1768,10 @@ static void layout_body(SDL_Window *win, int controls)
 	float split = display_fit_panel_top_base(
 		w, h,
 		sy); /* portrait, or a laptop's fold (Full UI's floor: below) */
+#ifdef __ANDROID__
+	if (g_dual.on)
+		split = g_dual.top;
+#endif
 	int portrait = split > 0.0f;
 	float py = portrait ? split : sy; /* the panel's top */
 	/* the toggle: in a phone's black bar left of the game, else in the safe area's top-left corner (over
@@ -1803,11 +1853,20 @@ static void layout_body(SDL_Window *win, int controls)
 				g_band = (SDL_FRect){ sx, sy + FU_PIC, sw,
 						      g_band.y + g_band.h -
 							      (sy + FU_PIC) };
+#ifdef __ANDROID__
+			if (g_dual.on) /* the second screen is the band's alone, the game never under it */
+				g_band = (SDL_FRect){ sx, py, sw, room };
+#endif
 		}
 		float d = g_density;
 		int n0 = g_nctl;
-		layout_portrait(sx, sw, foot,
-				g_band.h > 0 ? g_band.y + g_band.h : py, 0.0f);
+#ifdef __ANDROID__
+		if (!g_dual.on) /* the handheld's own controls are the pad */
+#endif
+			layout_portrait(sx, sw, foot,
+					g_band.h > 0 ? g_band.y + g_band.h :
+						       py,
+					0.0f);
 #ifdef FFXI_IOS
 		/* the pad at its size, anchored to the foot; the height under its discs given to the band (on
          * top of the band's saved share), so the screen's foot is not left empty */
@@ -1853,8 +1912,12 @@ static void layout_body(SDL_Window *win, int controls)
 		else
 			xi_panel_set_readout(0, 0, 0, 0);
 #else
+		/* two screens: the band shrinks onto the smaller one (g_dual.k / d); its units grown to match,
+		 * a little bigger than the system's for fingers */
+		float pk = g_dual.on && g_dual.k > 0.0f ? 1.25f * d / g_dual.k :
+							  1.0f;
 		xi_panel_set_rect(g_band.x * d, g_band.y * d, g_band.w * d,
-				  g_band.h * d, g_band.h > 0 ? d : 1.0f);
+				  g_band.h * d, g_band.h > 0 ? d * pk : 1.0f);
 #endif
 		xi_panel_set_area(
 			0, (int)(py * d), (int)(w * d),
@@ -2132,6 +2195,9 @@ void touch_mode_menu(const char *who)
 		fu_mode_name(cur));
 #ifdef FFXI_IOS
 	ios_native_mode_sheet(cur);
+#elif defined(__ANDROID__)
+	extern void android_mode_menu(int cur); /* android_overlay.c */
+	android_mode_menu(cur);
 #endif
 }
 /* (hot-host) the Kraken button (fu_kraken.h): in the game, in Touch Controller, the pad up */
@@ -2494,6 +2560,9 @@ static Uint32 SDLCALL release_later(void *release, SDL_TimerID timer,
 	return 0;
 }
 
+static void type_press(SDL_WindowID window);
+static void press_key(const Control *c, int i, int down, SDL_WindowID window);
+
 static void press(int i, int down, SDL_WindowID window)
 {
 	const Control *c = &g_ctl[i];
@@ -2506,9 +2575,23 @@ static void press(int i, int down, SDL_WindowID window)
 	if (c->ctl ==
 	    C_TYPE) /* the chat line opened (Space) and iOS's keyboard asked for */
 	{
+		if (down)
+			type_press(window);
+		return;
+	}
+	if (c->ctl != C_KEY && c->ctl != C_BUTTON && c->ctl != C_TRIGGER &&
+	    c->ctl != C_MACRO)
+		return;
+	press_key(c, i, down, window);
+}
+
+/* Type: the chat line opened (Space) and the keyboard asked for; again while typing, both put away */
+static void type_press(SDL_WindowID window)
+{
+	{
 #ifdef FFXI_IOS
 		/* (r17f1c) Full UI floating with iOS's bar: the bar alone (no Space); again while it is up: put away */
-		if (down && modern_fullui_floating() && ios_compose_enabled()) {
+		if (modern_fullui_floating() && ios_compose_enabled()) {
 			if (ios_compose_active())
 				SDL_SetAtomicInt(&g_kb_request, 2);
 			else
@@ -2517,7 +2600,7 @@ static void press(int i, int down, SDL_WindowID window)
 			return;
 		}
 #endif
-		if (down) {
+		{
 			g_key_window = window;
 			SDL_Window *w = SDL_GetWindowFromID(window);
 			if (w && SDL_TextInputActive(w) &&
@@ -2545,11 +2628,63 @@ static void press(int i, int down, SDL_WindowID window)
 			ios_haptic_tick();
 #endif
 		}
-		return;
 	}
-	if (c->ctl != C_KEY && c->ctl != C_BUTTON && c->ctl != C_TRIGGER &&
-	    c->ctl != C_MACRO)
-		return;
+}
+
+/* the second screen's keyboard button (android_overlay.c): Type, for the game's window */
+void touch_dual_type(void)
+{
+	if (g_win)
+		type_press(SDL_GetWindowID(g_win));
+}
+
+/* the second screen's Kraken sheet (android_overlay.c): 0 the Trusts view on or off, 1-4 a tap on
+ * the utility addon's slot (its quick actions) */
+static SDL_AtomicInt g_dual_edit;
+
+/* the sheet asked for the band's page editor; read once by the band */
+int touch_dual_edit_take(void)
+{
+	return SDL_CompareAndSwapAtomicInt(&g_dual_edit, 1, 0);
+}
+
+/* the Gear Builder on the upper screen: 1 asked for, 2 open */
+static SDL_AtomicInt g_dual_gear;
+
+/* op 0: Full UI takes the request, true once; op 1: its page closed */
+int touch_dual_gear(int op)
+{
+	if (op == 0)
+		return SDL_CompareAndSwapAtomicInt(&g_dual_gear, 1, 2);
+	SDL_SetAtomicInt(&g_dual_gear, 0);
+	return 0;
+}
+
+void touch_dual_kraken(int what)
+{
+	if (what == 6)
+		SDL_SetAtomicInt(&g_dual_gear, 1);
+	else if (what == 5)
+		SDL_SetAtomicInt(&g_dual_edit, 1);
+	else if (what == 0)
+		xi_panel_trusts_toggle();
+	else if (what >= 1 && what <= 4)
+		xi_panel_util_event(what, 1);
+}
+
+/* a utility slot's label for the sheet; 0 when no addon fills it */
+int touch_dual_util_label(int i, char *label, int n)
+{
+	return xi_panel_util_get(i - 1, label, n, NULL, NULL, NULL);
+}
+
+int touch_dual_trusts(void)
+{
+	return xi_panel_trusts();
+}
+
+static void press_key(const Control *c, int i, int down, SDL_WindowID window)
+{
 	if (down) /* the press shown at the game's corner, and felt */
 	{
 		const char *what = c->label		   ? c->label :
@@ -3395,7 +3530,7 @@ static bool SDLCALL touch(void *unused, SDL_Event *e)
 	if (!g_in_game)
 		return true; /* the sign-in screen's touches are its own (keep_event): no stick, no pad, no taps made into clicks */
 	if (e->type == SDL_EVENT_FINGER_DOWN && SDL_GetAtomicInt(&g_pad_used) &&
-	    !game_hidden()) {
+	    !game_hidden() && !g_dual.on) {
 		SDL_SetAtomicInt(
 			&g_pad_used,
 			0); /* back to the touch controls; this touch only brings them */
@@ -3407,6 +3542,13 @@ static bool SDLCALL touch(void *unused, SDL_Event *e)
 	int w = 0, h = 0;
 	window_points(SDL_GetWindowFromID(e->tfinger.windowID), &w, &h);
 	float x = e->tfinger.x * (float)w, y = e->tfinger.y * (float)h;
+#ifdef __ANDROID__
+	if (g_dual.on)
+		y = e->tfinger.touchID == PAD_TOUCH ?
+			    g_dual.top +
+				    e->tfinger.y * ((float)h - g_dual.top) :
+			    e->tfinger.y * g_dual.top;
+#endif
 	SDL_LockMutex(g_lock);
 	if (e->type == SDL_EVENT_FINGER_DOWN && modern_fullui_busy()) {
 		/* (hot-flap) a game menu session's transition running (~220 ms): a new finger waits (nothing it could hit is where
@@ -4436,6 +4578,27 @@ static void draw(void)
 				}
 		}
 	}
+#ifdef __ANDROID__
+	if (g_dual.on) {
+		GfxTouchShape pad[GFX_TOUCH_MAX];
+		int np = 0, nt = 0;
+		float k = g_dual.k / d, top = g_dual.top * d;
+		for (int i = 0; i < n; ++i) {
+			if (s[i].y < top) {
+				s[nt++] = s[i];
+				continue;
+			}
+			pad[np] = s[i];
+			pad[np].x *= k, pad[np].y = (s[i].y - top) * k;
+			pad[np].hw *= k, pad[np].hh *= k;
+			++np;
+		}
+		(void)nt; /* the top screen is the game's alone: nothing of ours over it */
+		gfx_set_touch_shapes(s, 0);
+		gfx_set_pad_shapes(pad, np);
+		return;
+	}
+#endif
 	gfx_set_touch_shapes(s, n);
 }
 
@@ -4454,6 +4617,11 @@ static void refresh(SDL_Window *win)
 	int show =
 		((!SDL_GetAtomicInt(&g_pad_used) && !g_hidden) || g_editing) &&
 		!pre_hidden() && !game_hidden();
+#ifdef __ANDROID__
+	if (g_dual.on) /* two screens: the band stays up beside a controller, there is no pad to give way */
+		show = (!g_hidden || g_editing) && !pre_hidden() &&
+		       !game_hidden();
+#endif
 	if (show != g_shown) {
 		g_shown = show;
 		if (!show) {
@@ -4472,7 +4640,7 @@ static void refresh(SDL_Window *win)
 			memset(g_fingers, 0, sizeof g_fingers), sticks(),
 				pad_release();
 		}
-		input_prefer_pad(show ? (uint32_t)g_vid : 0);
+		input_prefer_pad(show && !g_dual.on ? (uint32_t)g_vid : 0);
 		fprintf(stderr, "[touch] controls %s\n",
 			show	      ? "on" :
 			game_hidden() ? "off (Game mode)" :
@@ -4481,7 +4649,7 @@ static void refresh(SDL_Window *win)
 					"off (a controller in use)");
 	}
 	/* pad_attach runs on the game thread only */
-	if (g_shown && !g_pad) {
+	if (g_shown && !g_pad && !g_dual.on) {
 		pad_attach();
 		if (g_pad)
 			input_prefer_pad((uint32_t)g_vid);
@@ -4597,6 +4765,21 @@ void touch_frame(int in_game)
 	static int frames, had_pages = -1;
 	(void)in_game;
 	SDL_AddAtomicInt(&g_frames, 1);
+#ifdef __ANDROID__
+	/* two screens: the game's own view and menus on top, never Full UI over it (Touch Controller: the
+	 * bands below); Full UI turned on (its saved mode, a menu) is turned off again, at most every 2 s */
+	{
+		static Uint64 last;
+		Uint64 now = SDL_GetTicks();
+		if (SDL_GetAtomicInt(&g_dual_gear) == 2 && modern_fullui() == 0)
+			SDL_SetAtomicInt(&g_dual_gear, 0);
+		if (g_dual.on && !modern_pregame() && modern_fullui() > 0 &&
+		    !SDL_GetAtomicInt(&g_dual_gear) && now - last > 2000) {
+			last = now;
+			modern_ui_mode_want(FU_MODE_PAD);
+		}
+	}
+#endif
 	if (!g_lock)
 		return;
 	if (!g_in_game) /* the game is up: its packets counted from now (net_bars) */
@@ -4685,6 +4868,49 @@ void touch_frame(int in_game)
 	}
 #endif
 }
+
+#ifdef __ANDROID__
+/* the pad screen's size in pixels (0, 0: gone), from the UI thread */
+void touch_dual_screen(int w, int h)
+{
+	SDL_SetAtomicInt(&g_dual.w, w), SDL_SetAtomicInt(&g_dual.h, h);
+	SDL_Window *win = g_win;
+	if (!win) {
+		int n = 0;
+		SDL_Window **all = SDL_GetWindows(&n);
+		win = all && n > 0 ? all[0] : NULL;
+		SDL_free(all);
+	}
+	if (!win)
+		return;
+	SDL_Event e = { 0 };
+	e.type = SDL_EVENT_WINDOW_RESIZED;
+	e.window.windowID = SDL_GetWindowID(win);
+	SDL_PushEvent(&e);
+}
+
+/* A finger on the pad screen (x, y in its pixels), as SDL's own fingers */
+void touch_pad_finger(int action, long long id, float x, float y)
+{
+	int w = SDL_GetAtomicInt(&g_dual.w), h = SDL_GetAtomicInt(&g_dual.h);
+	SDL_Window *win = g_win;
+	if (w <= 0 || h <= 0 || !win)
+		return;
+	SDL_Event e = { 0 };
+	e.type = action == 0 ? SDL_EVENT_FINGER_DOWN :
+		 action == 1 ? SDL_EVENT_FINGER_MOTION :
+		 action == 2 ? SDL_EVENT_FINGER_UP :
+			       SDL_EVENT_FINGER_CANCELED;
+	e.tfinger.timestamp = SDL_GetTicksNS();
+	e.tfinger.touchID = PAD_TOUCH;
+	e.tfinger.fingerID = (SDL_FingerID)(0x50000000 + id);
+	e.tfinger.x = x / (float)w;
+	e.tfinger.y = y / (float)h;
+	e.tfinger.pressure = action == 2 ? 0.0f : 1.0f;
+	e.tfinger.windowID = SDL_GetWindowID(win);
+	SDL_PushEvent(&e);
+}
+#endif
 
 void touch_init(void)
 {

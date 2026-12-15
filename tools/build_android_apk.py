@@ -172,6 +172,11 @@ def main():
         )
         dex = out / 'dex'
         dex.mkdir()
+        # the classes as one zip: their paths one by one run past Windows' command-line limit (d8.bat)
+        classes_zip = out / 'classes.zip'
+        with zipfile.ZipFile(classes_zip, 'w') as z:
+            for c in sorted(classes.rglob('*.class')):
+                z.write(c, c.relative_to(classes).as_posix())
         run(
             [
                 BT / 'd8',
@@ -181,8 +186,8 @@ def main():
                 ANDROID_JAR,
                 '--output',
                 dex,
+                classes_zip,
             ]
-            + sorted(classes.rglob('*.class'))
         )
         unsigned = out / 'unsigned.apk'
         code, name = version()

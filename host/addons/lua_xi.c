@@ -2650,6 +2650,36 @@ static int pn_floating(
 	lua_pushboolean(L, xi_panel_float());
 	return 1;
 }
+static int pn_dual(lua_State *L) /* (): the panel has a screen of its own */
+{
+#ifdef __ANDROID__
+	extern int touch_dual_on(void); /* touch.c */
+	lua_pushboolean(L, touch_dual_on());
+#else
+	lua_pushboolean(L, 0);
+#endif
+	return 1;
+}
+static int pn_dual_edit(lua_State *L) /* (): the sheet asked for the editor */
+{
+#ifdef __ANDROID__
+	extern int touch_dual_edit_take(void); /* touch.c */
+	lua_pushboolean(L, touch_dual_edit_take());
+#else
+	lua_pushboolean(L, 0);
+#endif
+	return 1;
+}
+static int pn_dual_gear(lua_State *L) /* (op): see touch_dual_gear */
+{
+#ifdef __ANDROID__
+	extern int touch_dual_gear(int op); /* touch.c */
+	lua_pushboolean(L, touch_dual_gear((int)luaL_optinteger(L, 1, 0)));
+#else
+	lua_pushboolean(L, 0);
+#endif
+	return 1;
+}
 static int
 pn_hits(lua_State *
 		L) /* ({ {x, y, w, h}, ... }): where the floating elements are (points), their fingers the panel's */
@@ -3055,6 +3085,9 @@ static const luaL_Reg PANEL[] = { { "native_page", pn_page },
 				  { "expand", pn_expand },
 				  { "expanded", pn_expanded },
 				  { "floating", pn_floating },
+				  { "dual", pn_dual },
+				  { "dual_edit", pn_dual_edit },
+				  { "dual_gear", pn_dual_gear },
 				  { "drawer", pn_drawer },
 				  { "safe_top", pn_safe_top },
 				  { "avoid", pn_avoid },

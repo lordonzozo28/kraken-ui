@@ -39,9 +39,14 @@ void android_overlay_present_rect(int x, int y, int w, int h);
 void android_mobile_init(void);
 void touch_init(void); /* touch.c */
 
+void touch_dual_screen(int w, int h); /* touch.c */
+void touch_pad_finger(int action, long long id, float x, float y);
+
 static SDL_Mutex *g_lock;
-static GfxTouchShape g_last[GFX_TOUCH_MAX];
-static int g_nlast = -1;
+static SDL_AtomicInt g_pad_screen; /* a second screen is up (nativePadScreen) */
+/* what each screen was sent last: 0 the game's, 1 the pad's */
+static GfxTouchShape g_last[2][GFX_TOUCH_MAX];
+static int g_nlast[2] = { -1, -1 };
 
 static SDL_Mutex *lock(void)
 {
@@ -82,17 +87,17 @@ static int call(const char *name, const char *sig, ...)
  * Eight numbers per shape (x, y, hw, hh in surface pixels, kind, sym,
  * pressed, alpha), and one label per line.
  */
-void gfx_set_touch_shapes(const GfxTouchShape *shapes, int n)
+static void send_shapes(int screen, const GfxTouchShape *shapes, int n)
 {
 	n = n < 0 ? 0 : n > GFX_TOUCH_MAX ? GFX_TOUCH_MAX : n;
 	SDL_LockMutex(lock());
-	if (n == g_nlast &&
-	    !memcmp(shapes, g_last, sizeof *shapes * (size_t)n)) {
+	if (n == g_nlast[screen] &&
+	    !memcmp(shapes, g_last[screen], sizeof *shapes * (size_t)n)) {
 		SDL_UnlockMutex(g_lock);
 		return;
 	}
-	memcpy(g_last, shapes, sizeof *shapes * (size_t)n);
-	g_nlast = n;
+	memcpy(g_last[screen], shapes, sizeof *shapes * (size_t)n);
+	g_nlast[screen] = n;
 	float v[GFX_TOUCH_MAX * 8];
 	char labels[GFX_TOUCH_MAX * 9 + 1] = "";
 	for (int i = 0; i < n; ++i) {
@@ -113,7 +118,8 @@ void gfx_set_touch_shapes(const GfxTouchShape *shapes, int n)
 		jstring l = (*env)->NewStringUTF(env, labels);
 		if (a && l) {
 			(*env)->SetFloatArrayRegion(env, a, 0, n * 8, v);
-			call("setTouchShapes", "([FLjava/lang/String;)V", a, l);
+			call(screen ? "setPadShapes" : "setTouchShapes",
+			     "([FLjava/lang/String;)V", a, l);
 		}
 		if (a)
 			(*env)->DeleteLocalRef(env, a);
@@ -121,6 +127,133 @@ void gfx_set_touch_shapes(const GfxTouchShape *shapes, int n)
 			(*env)->DeleteLocalRef(env, l);
 	}
 	SDL_UnlockMutex(g_lock);
+}
+
+void gfx_set_touch_shapes(const GfxTouchShape *shapes, int n)
+{
+	send_shapes(0, shapes, n);
+}
+
+void gfx_set_pad_shapes(const GfxTouchShape *shapes, int n)
+{
+	send_shapes(1, shapes, n);
+}
+
+/* GameActivity's PadScreen: the second screen's size, and its fingers */
+JNIEXPORT void JNICALL
+Java_com_rubymatrix_xionanything_GameActivity_nativePadScreen(JNIEnv *env,
+							       jclass cls,
+							       jint w, jint h)
+{
+	(void)env, (void)cls;
+	SDL_SetAtomicInt(&g_pad_screen, w > 0 && h > 0);
+	touch_dual_screen(w, h);
+}
+
+JNIEXPORT void JNICALL
+Java_com_rubymatrix_xionanything_GameActivity_nativePadFinger(
+	JNIEnv *env, jclass cls, jint action, jlong id, jfloat x, jfloat y)
+{
+	(void)env, (void)cls;
+	touch_pad_finger(action, id, x, y);
+}
+
+/* signin.c: the sign-in's one-time code has the focus (on), or not: the number pad on the second screen */
+int android_signin_keypad(int on)
+{
+	static int said = -1;
+	on = on && SDL_GetAtomicInt(&g_pad_screen);
+	if (on != said) {
+		said = on;
+		call("setSigninKeypad", "(Z)V", (jboolean)(on != 0));
+	}
+	return on;
+}
+
+/* GameActivity's number pad: 0-9 a digit, 10 Backspace, 11 Enter, as typed on a keyboard; 12 the
+ * second screen's keyboard button (touch.c's Type: the chat line and the keyboard) */
+JNIEXPORT void JNICALL
+Java_com_rubymatrix_xionanything_GameActivity_nativeSigninKey(JNIEnv *env,
+							       jclass cls,
+							       jint k)
+{
+	static const char *const DIGITS[10] = { "0", "1", "2", "3", "4",
+						"5", "6", "7", "8", "9" };
+	(void)env, (void)cls;
+	SDL_Event e;
+	SDL_zero(e);
+	if (k == 12) {
+		extern void touch_dual_type(void); /* touch.c */
+		touch_dual_type();
+		return;
+	}
+	if (k >= 0 && k <= 9) {
+		e.type = SDL_EVENT_TEXT_INPUT;
+		e.text.timestamp = SDL_GetTicksNS();
+		e.text.text = DIGITS[k];
+		SDL_PushEvent(&e);
+		return;
+	}
+	e.type = SDL_EVENT_KEY_DOWN;
+	e.key.timestamp = SDL_GetTicksNS();
+	e.key.down = true;
+	e.key.key = k == 10 ? SDLK_BACKSPACE : SDLK_RETURN;
+	e.key.scancode = k == 10 ? SDL_SCANCODE_BACKSPACE : SDL_SCANCODE_RETURN;
+	SDL_PushEvent(&e);
+	e.type = SDL_EVENT_KEY_UP, e.key.down = false;
+	SDL_PushEvent(&e);
+}
+
+/* touch.c's touch_mode_menu: the Kraken UI menu (Touch, Touch Controller, Game), cur the mode now */
+void android_mode_menu(int cur)
+{
+	call("showModeMenu", "(I)V", (jint)cur);
+}
+
+void modern_ui_mode_want(int m); /* modern.c: done at the game's next frame */
+void touch_mode_menu(const char *who); /* touch.c */
+
+/* GameActivity: a mode picked (fu_mode.h's numbers), or the Kraken button (-1: open the menu) */
+JNIEXPORT void JNICALL
+Java_com_rubymatrix_xionanything_GameActivity_nativeUiMode(JNIEnv *env,
+							    jclass cls, jint m)
+{
+	(void)env, (void)cls;
+	if (m < 0)
+		touch_mode_menu("the Kraken button");
+	else
+		modern_ui_mode_want(m);
+}
+
+/* gui.cpp's panel_render: the addons' panel for the second screen, w x h A8R8G8B8 (an int per pixel, as
+ * Android's ARGB); NULL for none. One Java array is kept and refilled. */
+void android_pad_pixels(const void *argb, int w, int h)
+{
+	static jintArray arr;
+	static int n, none;
+	JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+	if (!env)
+		return;
+	if (!argb || w <= 0 || h <= 0) {
+		if (!none)
+			call("setPadPixels", "([III)V", (jintArray)NULL, 0, 0);
+		none = 1;
+		return;
+	}
+	none = 0;
+	if (!arr || n != w * h) {
+		if (arr)
+			(*env)->DeleteGlobalRef(env, arr);
+		jintArray a = (*env)->NewIntArray(env, w * h);
+		arr = a ? (jintArray)(*env)->NewGlobalRef(env, a) : NULL;
+		if (a)
+			(*env)->DeleteLocalRef(env, a);
+		n = arr ? w * h : 0;
+		if (!arr)
+			return;
+	}
+	(*env)->SetIntArrayRegion(env, arr, 0, n, (const jint *)argb);
+	call("setPadPixels", "([III)V", arr, (jint)w, (jint)h);
 }
 
 /* The picture behind the bars beside the game (RGBA8, copied), dimmed by the view; NULL for none */
@@ -180,4 +313,55 @@ void android_mobile_init(void)
 		fprintf(stderr, "[android] wallpaper %s (%dx%d)\n", path, w, h);
 		break;
 	}
+}
+
+/* the second screen's Kraken sheet (GameActivity): what it shows and what a tap does (touch.c) */
+void touch_dual_kraken(int what);
+int touch_dual_util_label(int i, char *label, int n);
+int touch_dual_trusts(void);
+
+JNIEXPORT void JNICALL
+Java_com_rubymatrix_xionanything_GameActivity_nativeKraken(JNIEnv *env,
+							   jclass cls, jint what)
+{
+	(void)env, (void)cls;
+	touch_dual_kraken(what);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_rubymatrix_xionanything_GameActivity_nativeUtilLabel(JNIEnv *env,
+							      jclass cls,
+							      jint i)
+{
+	char label[16] = "";
+	(void)cls;
+	if (!touch_dual_util_label(i, label, sizeof label) || !label[0])
+		return NULL;
+	return (*env)->NewStringUTF(env, label);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_rubymatrix_xionanything_GameActivity_nativeTrustsOn(JNIEnv *env,
+							     jclass cls)
+{
+	(void)env, (void)cls;
+	return touch_dual_trusts() ? JNI_TRUE : JNI_FALSE;
+}
+
+/* The navigation bar's height in the surface's pixels, bar hidden or not (GameActivity); display_fit.c
+ * ends the picture above it */
+static SDL_AtomicInt g_foot_inset;
+
+int android_foot_inset(void)
+{
+	return SDL_GetAtomicInt(&g_foot_inset);
+}
+
+JNIEXPORT void JNICALL
+Java_com_rubymatrix_xionanything_GameActivity_nativeFootInset(JNIEnv *env,
+							      jclass cls,
+							      jint px)
+{
+	(void)env, (void)cls;
+	SDL_SetAtomicInt(&g_foot_inset, px > 0 ? px : 0);
 }

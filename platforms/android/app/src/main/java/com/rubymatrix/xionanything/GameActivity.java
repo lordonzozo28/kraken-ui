@@ -1,7 +1,10 @@
 package com.rubymatrix.xionanything;
 
 import android.Manifest;
+import android.app.Presentation;
 import android.content.Context;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -60,12 +63,537 @@ import org.libsdl.app.SDLControllerManager;
  * The intent's gfx_test extra runs the offscreen graphics fixture instead of the game. */
 public final class GameActivity extends SDLActivity {
     private Overlay overlay;
+    private PadScreen padScreen;
+
+    // platforms/android/android_overlay.c: the second screen's size (0, 0: none), and a finger on it
+    // (action 0 down, 1 move, 2 up, 3 cancelled; x, y in its pixels)
+    static native void nativePadScreen(int w, int h);
+    static native void nativePadFinger(int action, long id, float x, float y);
+    // a Kraken UI mode picked (0 Touch, 1 Touch Controller, 2 Game), or -1: open the menu
+    static native void nativeUiMode(int mode);
+    // the sign-in's number pad: 0-9 a digit, 10 Backspace, 11 Enter; 12 the game's chat line and keyboard
+    static native void nativeSigninKey(int key);
+
+    // the navigation bar's height, bar hidden or not: the picture ends above it (display_fit.c)
+    static native void nativeFootInset(int px);
+
+    // the Kraken sheet: 0 the Trusts view on or off, 1-4 a quick action (the utility addon's slot)
+    static native void nativeKraken(int what);
+    static native String nativeUtilLabel(int slot);
+    static native boolean nativeTrustsOn();
+
+    // android_overlay.c (signin.c): the one-time code has the focus, so the second screen shows a number pad
+    public void setSigninKeypad(boolean on) {
+        PadScreen p = padScreen;
+        if (p != null)
+            p.view.setKeypad(on);
+    }
+
+    // android_overlay.c (touch_mode_menu): the Kraken UI menu, on the second screen when there is one
+    public void showModeMenu(final int cur) {
+        runOnUiThread(new Runnable() { @Override public void run() {
+            PadScreen p = padScreen;
+            Context c = p != null ? p.getContext() : GameActivity.this;
+            // with the second screen: the game's own view on top always, so Full UI is not offered
+            final boolean two = p != null;
+            String[] modes = two ? new String[] {"Bands on the lower screen", "Game only (no bands)"}
+                    : new String[] {"Touch (Full UI)", "Touch Controller (bands)", "Game (no Kraken UI)"};
+            final int first = two ? 1 : 0;
+            try {
+                android.app.AlertDialog d = new android.app.AlertDialog.Builder(c)
+                        .setTitle("Kraken UI")
+                        .setSingleChoiceItems(modes, cur - first, new android.content.DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(android.content.DialogInterface dlg, int which) {
+                                nativeUiMode(which + first);
+                                dlg.dismiss();
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .create();
+                d.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                d.show();
+            } catch (RuntimeException e) {
+                Log.w("xi", "no mode menu: " + e);
+            }
+        } });
+    }
+
+    /* A second screen that takes a presentation (the AYN Thor's lower one): the pad goes there, so the
+     * game has the top screen to itself. host/touch.c lays the pad out for it (touch_dual_screen). */
+    private void showPadScreen() {
+        if (mBrokenLibraries || padScreen != null)
+            return;
+        DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        Display[] shown = dm == null ? new Display[0] : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+        Display here = getWindowManager().getDefaultDisplay();
+        for (Display d : shown) {
+            if (here != null && d.getDisplayId() == here.getDisplayId())
+                continue;
+            try {
+                padScreen = new PadScreen(this, d);
+                padScreen.show();
+                Log.i("xi", "pad on display " + d.getDisplayId());
+            } catch (RuntimeException e) {
+                Log.w("xi", "no pad screen: " + e);
+                padScreen = null;
+            }
+            return;
+        }
+    }
+
+    private void hidePadScreen() {
+        if (padScreen == null)
+            return;
+        padScreen.dismiss();
+        padScreen = null;
+        nativePadScreen(0, 0);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        showPadScreen();
+    }
+
+    /* The game edge to edge: the status and navigation bars hidden, a swipe from the edge shows them for a
+     * moment. SDL shows them again when it sets its window's style, so they are hidden again whenever
+     * they come back. */
+    private boolean barsWatched;
+
+    private void hideBars() {
+        if (mBrokenLibraries || Build.VERSION.SDK_INT < 30)
+            return;
+        android.view.WindowInsetsController c = getWindow().getInsetsController();
+        if (c == null)
+            return;
+        c.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        c.hide(android.view.WindowInsets.Type.systemBars());
+        // the game's view under the bars and the cutout too: otherwise it keeps the bars' room
+        // (the navigation bar's 55 rows) even with the bars hidden, and the picture is cut there
+        getWindow().setDecorFitsSystemWindows(false);
+        android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+        if (lp.layoutInDisplayCutoutMode
+                != android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS) {
+            lp.layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            getWindow().setAttributes(lp);
+        }
+        if (barsWatched)
+            return;
+        barsWatched = true;
+        final View decor = getWindow().getDecorView();
+        android.view.WindowInsets now = decor.getRootWindowInsets();
+        if (now != null)
+            nativeFootInset(now.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom);
+        decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public android.view.WindowInsets onApplyWindowInsets(View v, android.view.WindowInsets in) {
+                nativeFootInset(in.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom);
+                if (in.isVisible(android.view.WindowInsets.Type.systemBars()))
+                    v.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            hideBars();
+                        }
+                    }, 2500);
+                return v.onApplyWindowInsets(in);
+            }
+        });
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus)
+            hideBars();
+    }
+
+    @Override
+    protected void onDestroy() {
+        KeepAlive.stop(this);
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onPause() {
+        hidePadScreen();
+        super.onPause();
+    }
+
+    // android_overlay.c: the addons' panel (the bands, Full UI's pages), w x h ARGB; null for none
+    public void setPadPixels(int[] argb, int w, int h) {
+        PadScreen p = padScreen;
+        if (p != null)
+            p.view.setPixels(argb, w, h);
+    }
+
+    public void setPadShapes(float[] shapes, String labels) {
+        PadScreen p = padScreen;
+        if (p != null)
+            p.view.setShapes(shapes, labels.split("\n", -1));
+    }
+
+    static final class PadScreen extends Presentation {
+        final PadView view;
+
+        PadScreen(Context context, Display display) {
+            super(context, display);
+            view = new PadView(getContext());
+            setContentView(view);
+            // A touch here never takes the keys from the game: the controller keeps driving it
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+        }
+    }
+
+    /* The pad's own view on the second screen: drawn as Overlay draws, and every finger on it sent to
+     * host/touch.c as the pad's (touch_pad_finger). */
+    static final class PadView extends Overlay {
+        private Bitmap panel;
+        private final Paint panelPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Rect panelDst = new Rect();
+
+        PadView(Context context) {
+            super(context);
+            setBackgroundColor(Color.BLACK);
+        }
+
+        void setPixels(int[] argb, int w, int h) {
+            synchronized (this) {
+                if (argb == null || w <= 0 || h <= 0) {
+                    panel = null;
+                } else {
+                    if (panel == null || panel.getWidth() != w || panel.getHeight() != h)
+                        panel = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    panel.setPixels(argb, 0, w, 0, 0, w, h);
+                }
+            }
+            postInvalidate();
+        }
+
+        // the sign-in's number pad, over everything while the one-time code has the focus
+        private volatile boolean keypad;
+        private int keyDown = -1;
+        private static final String[] KEYS = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "\u232B", "0", "OK"};
+        private static final int[] KEY_CODES = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11};
+        private final Paint keyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        void setKeypad(boolean on) {
+            keypad = on;
+            keyDown = -1;
+            postInvalidate();
+        }
+
+        // the pad's key i (0..11, left to right, top to bottom) into r
+        private void keyRect(int i, RectF r) {
+            float top = getHeight() * 0.14f, gap = getHeight() * 0.025f;
+            float kh = (getHeight() - top - gap * 4) / 4, kw = Math.min(kh * 1.9f, (getWidth() - gap * 4) / 3);
+            float left = (getWidth() - (kw * 3 + gap * 2)) / 2;
+            int c = i % 3, row = i / 3;
+            r.set(left + c * (kw + gap), top + row * (kh + gap), left + c * (kw + gap) + kw, top + row * (kh + gap) + kh);
+        }
+
+        private int keyAt(float x, float y) {
+            RectF r = new RectF();
+            for (int i = 0; i < 12; ++i) {
+                keyRect(i, r);
+                if (r.contains(x, y))
+                    return i;
+            }
+            return -1;
+        }
+
+        private void drawKeypad(Canvas canvas) {
+            canvas.drawColor(0xF0101018);
+            float dp = getResources().getDisplayMetrics().density;
+            keyPaint.setTextAlign(Paint.Align.CENTER);
+            keyPaint.setStyle(Paint.Style.FILL);
+            keyPaint.setColor(0xFFD8B04A);
+            keyPaint.setTextSize(getHeight() * 0.055f);
+            canvas.drawText("One-time password", getWidth() / 2f, getHeight() * 0.09f, keyPaint);
+            RectF r = new RectF();
+            for (int i = 0; i < 12; ++i) {
+                keyRect(i, r);
+                keyPaint.setStyle(Paint.Style.FILL);
+                keyPaint.setColor(i == keyDown ? 0xFFD8B04A : i == 11 ? 0xFF3A3220 : 0xFF24222C);
+                canvas.drawRoundRect(r, 14 * dp, 14 * dp, keyPaint);
+                keyPaint.setStyle(Paint.Style.STROKE);
+                keyPaint.setStrokeWidth(1.5f * dp);
+                keyPaint.setColor(0xFF6A5A30);
+                canvas.drawRoundRect(r, 14 * dp, 14 * dp, keyPaint);
+                keyPaint.setStyle(Paint.Style.FILL);
+                keyPaint.setColor(i == keyDown ? Color.BLACK : Color.WHITE);
+                keyPaint.setTextSize(r.height() * (i == 11 ? 0.38f : 0.5f));
+                canvas.drawText(KEYS[i], r.centerX(), r.centerY() + keyPaint.getTextSize() * 0.36f, keyPaint);
+            }
+        }
+
+        private boolean keypadTouch(MotionEvent e) {
+            int a = e.getActionMasked(), at = e.getActionIndex();
+            if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) {
+                int k = keyAt(e.getX(at), e.getY(at));
+                if (k >= 0) {
+                    keyDown = k;
+                    nativeSigninKey(KEY_CODES[k]);
+                    invalidate();
+                }
+            } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP || a == MotionEvent.ACTION_CANCEL) {
+                keyDown = -1;
+                invalidate();
+            }
+            return true;
+        }
+
+        // the keyboard button, left of the Kraken button: the game's chat line and the keyboard
+        private final RectF chat = new RectF();
+        private long chatFinger = -1;
+
+        // the Kraken button, the second screen's bottom right corner: the Kraken UI menu
+        private final RectF kraken = new RectF();
+        private final Paint krakenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private long krakenFinger = -1;
+
+        // the Kraken sheet (the Kraken button): the Trusts view, the utility addon's quick actions,
+        // and the bands on or off; drawn here, over the panel, as big tiles
+        private boolean sheet, gameOnly;
+        private final RectF[] tiles = new RectF[8];
+        private final String[] tileLabels = new String[8];
+        private int tileDown = -1;
+        private Bitmap emblem;
+        private boolean emblemTried;
+
+        private Bitmap emblem() {
+            if (!emblemTried) {
+                emblemTried = true;
+                java.io.File f = new java.io.File(getContext().getExternalFilesDir(null),
+                        "data/ashita/addons/fullui/art/brand_kraken.png");
+                emblem = android.graphics.BitmapFactory.decodeFile(f.getPath());
+            }
+            return emblem;
+        }
+
+        private void layoutSheet() {
+            float d = getResources().getDisplayMetrics().density, m = 14 * d;
+            float top = 64 * d, bottom = kraken.top - m;
+            float w = (getWidth() - 4 * m) / 3, h = (bottom - top - 2 * m) / 3;
+            for (int i = 0; i < 8; ++i) {
+                int col = i % 3, row = i / 3;
+                if (tiles[i] == null)
+                    tiles[i] = new RectF();
+                tiles[i].set(m + col * (w + m), top + row * (h + m), m + col * (w + m) + w, top + row * (h + m) + h);
+            }
+            tileLabels[0] = nativeTrustsOn() ? "Trusts \u2713" : "Trusts";
+            for (int i = 1; i <= 4; ++i)
+                tileLabels[i] = nativeUtilLabel(i);
+            tileLabels[5] = gameOnly ? "Show bands" : "Game only";
+            tileLabels[6] = "Edit band";
+            tileLabels[7] = "Gear builder";
+        }
+
+        private void drawSheet(Canvas canvas) {
+            float d = getResources().getDisplayMetrics().density;
+            canvas.drawColor(0xF0100E16);
+            layoutSheet();
+            krakenPaint.setTextAlign(Paint.Align.CENTER);
+            krakenPaint.setStyle(Paint.Style.FILL);
+            krakenPaint.setColor(0xFFD8B04A);
+            krakenPaint.setTextSize(30 * d);
+            canvas.drawText("Kraken UI", getWidth() / 2f, 44 * d, krakenPaint);
+            for (int i = 0; i < 8; ++i) {
+                String l = tileLabels[i];
+                if (l == null)
+                    continue;
+                RectF r = tiles[i];
+                krakenPaint.setStyle(Paint.Style.FILL);
+                krakenPaint.setColor(i == tileDown ? 0xFFD8B04A : 0xFF241F30);
+                canvas.drawRoundRect(r, 18 * d, 18 * d, krakenPaint);
+                krakenPaint.setStyle(Paint.Style.STROKE);
+                krakenPaint.setStrokeWidth(2 * d);
+                krakenPaint.setColor(0xFFD8B04A);
+                canvas.drawRoundRect(r, 18 * d, 18 * d, krakenPaint);
+                krakenPaint.setStyle(Paint.Style.FILL);
+                krakenPaint.setColor(i == tileDown ? Color.BLACK : Color.WHITE);
+                krakenPaint.setTextSize(Math.min(r.height() * 0.3f, 34 * d));
+                canvas.drawText(l, r.centerX(), r.centerY() + krakenPaint.getTextSize() * 0.35f, krakenPaint);
+            }
+            postInvalidateDelayed(500); // the quick actions' labels change (recasts)
+        }
+
+        private int tileAt(float x, float y) {
+            for (int i = 0; i < 8; ++i)
+                if (tileLabels[i] != null && tiles[i] != null && tiles[i].contains(x, y))
+                    return i;
+            return -1;
+        }
+
+        private void tileTap(int i) {
+            if (i == 5) {
+                gameOnly = !gameOnly;
+                nativeUiMode(gameOnly ? 2 : 1);
+                sheet = false;
+            } else if (i == 7) {
+                nativeKraken(6); // the Gear Builder, on the upper screen
+                nativeUiMode(0);
+                sheet = false;
+            } else if (i == 6) {
+                nativeKraken(5); // the band's page editor
+                sheet = false;
+            } else {
+                nativeKraken(i);
+                if (i == 0)
+                    sheet = false; // the Trusts view is on the band: show it
+            }
+        }
+
+        private void placeKraken() {
+            // Both fit under the Status box: the band's right column, 30% wide.
+            float r = Math.min(40 * getResources().getDisplayMetrics().density, getWidth() * 0.30f / 4.9f);
+            float m = r * 0.3f;
+            kraken.set(getWidth() - m - 2 * r, getHeight() - m - 2 * r, getWidth() - m, getHeight() - m);
+            chat.set(kraken.left - m - 2 * r, kraken.top, kraken.left - m, kraken.bottom);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            synchronized (this) {
+                if (panel != null) {
+                    panelDst.set(0, 0, getWidth(), getHeight());
+                    canvas.drawBitmap(panel, null, panelDst, panelPaint);
+                }
+            }
+            super.onDraw(canvas);
+            placeKraken();
+            if (sheet)
+                drawSheet(canvas);
+            krakenPaint.setStyle(Paint.Style.FILL);
+            krakenPaint.setColor(krakenFinger >= 0 ? 0xE0D8B04A : 0xB0201C28);
+            canvas.drawOval(kraken, krakenPaint);
+            krakenPaint.setStyle(Paint.Style.STROKE);
+            krakenPaint.setStrokeWidth(2 * getResources().getDisplayMetrics().density);
+            krakenPaint.setColor(0xFFD8B04A);
+            canvas.drawOval(kraken, krakenPaint);
+            Bitmap em = emblem();
+            if (em != null) {
+                float in = kraken.width() * 0.12f;
+                canvas.drawBitmap(em, null, new RectF(kraken.left + in, kraken.top + in, kraken.right - in,
+                        kraken.bottom - in), panelPaint);
+            } else {
+                krakenPaint.setStyle(Paint.Style.FILL);
+                krakenPaint.setColor(Color.WHITE);
+                krakenPaint.setTextAlign(Paint.Align.CENTER);
+                krakenPaint.setTextSize(kraken.height() * 0.5f);
+                canvas.drawText("K", kraken.centerX(), kraken.centerY() + kraken.height() * 0.18f, krakenPaint);
+            }
+            // the keyboard button: a key cap's outline and three rows of keys
+            krakenPaint.setStyle(Paint.Style.FILL);
+            krakenPaint.setColor(chatFinger >= 0 ? 0xE0D8B04A : 0xB0201C28);
+            canvas.drawOval(chat, krakenPaint);
+            krakenPaint.setStyle(Paint.Style.STROKE);
+            krakenPaint.setColor(0xFFD8B04A);
+            canvas.drawOval(chat, krakenPaint);
+            float kw = chat.width() * 0.5f, kh = chat.height() * 0.32f, cx = chat.centerX(), cy = chat.centerY();
+            krakenPaint.setColor(Color.WHITE);
+            canvas.drawRoundRect(cx - kw / 2, cy - kh / 2, cx + kw / 2, cy + kh / 2, kh * 0.2f, kh * 0.2f, krakenPaint);
+            krakenPaint.setStyle(Paint.Style.FILL);
+            for (int row = 0; row < 2; ++row)
+                for (int k = 0; k < 4; ++k)
+                    canvas.drawCircle(cx - kw * 0.33f + k * kw * 0.22f, cy - kh * 0.2f + row * kh * 0.3f,
+                            kh * 0.06f, krakenPaint);
+            canvas.drawLine(cx - kw * 0.22f, cy + kh * 0.3f, cx + kw * 0.22f, cy + kh * 0.3f, krakenPaint);
+            if (keypad)
+                drawKeypad(canvas);
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int ow, int oh) {
+            super.onSizeChanged(w, h, ow, oh);
+            nativePadScreen(w, h);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (keypad)
+                return keypadTouch(e);
+            int a = e.getActionMasked(), at = e.getActionIndex();
+            long pid = e.getPointerId(at);
+            if ((a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) && chatFinger < 0
+                    && chat.contains(e.getX(at), e.getY(at))) {
+                chatFinger = pid;
+                invalidate();
+                return true;
+            }
+            if (chatFinger >= 0 && (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP
+                    || a == MotionEvent.ACTION_CANCEL) && (pid == chatFinger || a == MotionEvent.ACTION_CANCEL)) {
+                boolean tap = a != MotionEvent.ACTION_CANCEL && chat.contains(e.getX(at), e.getY(at));
+                chatFinger = -1;
+                invalidate();
+                if (tap)
+                    nativeSigninKey(12);
+                if (e.getPointerCount() <= 1)
+                    return true;
+            }
+            if ((a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) && krakenFinger < 0
+                    && kraken.contains(e.getX(at), e.getY(at))) {
+                krakenFinger = pid;
+                invalidate();
+                return true;
+            }
+            if (krakenFinger >= 0 && (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP
+                    || a == MotionEvent.ACTION_CANCEL) && (pid == krakenFinger || a == MotionEvent.ACTION_CANCEL)) {
+                boolean tap = a != MotionEvent.ACTION_CANCEL && kraken.contains(e.getX(at), e.getY(at));
+                krakenFinger = -1;
+                invalidate();
+                if (tap) {
+                    sheet = !sheet;
+                    tileDown = -1;
+                }
+                if (e.getPointerCount() <= 1)
+                    return true;
+            }
+            if (sheet) { // the sheet takes every other finger: a tile, or a tap outside closes it
+                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN)
+                    tileDown = tileAt(e.getX(at), e.getY(at));
+                else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP) {
+                    int t = tileAt(e.getX(at), e.getY(at));
+                    if (t >= 0 && t == tileDown)
+                        tileTap(t);
+                    else if (tileDown < 0 && t < 0)
+                        sheet = false;
+                    tileDown = -1;
+                } else if (a == MotionEvent.ACTION_CANCEL)
+                    tileDown = -1;
+                invalidate();
+                return true;
+            }
+            switch (a) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN:
+                nativePadFinger(0, e.getPointerId(at), e.getX(at), e.getY(at));
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_POINTER_UP:
+                nativePadFinger(2, e.getPointerId(at), e.getX(at), e.getY(at));
+                break;
+            case MotionEvent.ACTION_MOVE:
+                for (int i = 0; i < e.getPointerCount(); ++i)
+                    nativePadFinger(1, e.getPointerId(i), e.getX(i), e.getY(i));
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                for (int i = 0; i < e.getPointerCount(); ++i)
+                    nativePadFinger(3, e.getPointerId(i), e.getX(i), e.getY(i));
+                break;
+            default:
+                return false;
+            }
+            return true;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (mBrokenLibraries || mLayout == null)
             return;
+        KeepAlive.start(this); // connected with the screen off or another app in front
         overlay = new Overlay(this);
         mLayout.addView(overlay,
                 new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -120,7 +648,7 @@ public final class GameActivity extends SDLActivity {
      * dark glass, lighter at the top, a light rim and a soft shadow, with a symbol or a label. The
      * shapes are in the surface's pixels, which this view's are. Not focusable, and not clickable:
      * every touch is the surface's. */
-    static final class Overlay extends View {
+    static class Overlay extends View {
         // gfx.h's GFX_TOUCH_* and GFX_SYM_*
         static final int BACK = 0, BUTTON = 1, PILL = 2, RING = 3, KNOB = 4;
         static final int CROSS = 1, CIRCLE = 2, SQUARE = 3, TRIANGLE = 4, UP = 5, DOWN = 6, LEFT = 7, RIGHT = 8,
@@ -510,7 +1038,7 @@ public final class GameActivity extends SDLActivity {
         }
         ArrayList<String> args = new ArrayList<>(Arrays.asList("--game", game.getPath(), "--data-dir", data.getPath(),
                 "--reg", reg.getPath(), "--reg-overlay", new File(data, "settings.reg").getPath(), "--user-dir",
-                new File(data, "USER").getPath(), "--aspect", "off"));
+                new File(data, "USER").getPath(), "--aspect", "off", "--android-addons", "1"));
         // the launcher's, when it started the game (an account's server and options), after these
         String[] extra = getIntent().getStringArrayExtra(EXTRA_ARGS);
         if (extra != null)

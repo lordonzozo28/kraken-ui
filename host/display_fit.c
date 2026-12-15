@@ -140,6 +140,19 @@ static int read_window(SDL_Window *win, DisplayIn *in)
 		in->safe_h = in->win_h;
 		in->portrait_game = top > 0.0f ? top / (float)in->win_h : 0.0f;
 	}
+#ifdef __ANDROID__
+	{
+		/* the navigation bar's rows: some devices (the AYN Thor) keep them black over every app,
+		 * bar hidden or not, so the picture ends above them */
+		extern int android_foot_inset(void); /* android_overlay.c */
+		int foot = (int)ceilf((float)android_foot_inset() /
+				      (in->density > 0.0f ? in->density : 1.0f));
+		if (!portrait && foot > 0 && foot < in->win_h / 4 &&
+		    in->safe_h > 0)
+			in->safe_h = SDL_min(in->safe_h,
+					     in->win_h - in->safe_y - foot);
+	}
+#endif
 #ifdef FFXI_MOBILE
 	/* Game mode upright: no pad below, so the game sits in the middle. */
 	if (portrait && !laptop && touch_game_mode() && !modern_pregame() &&
@@ -189,6 +202,11 @@ void display_fit_frame(void)
 	DisplayOut o;
 	display_policy(&in, &o);
 	g_last_out = o, g_last_ok = 1;
+	fprintf(stderr,
+		"[display] now %dx%d pt, safe %dx%d at %d,%d, game share %.3f: the game %dx%d into %d,%d %dx%d\n",
+		in.win_w, in.win_h, in.safe_w, in.safe_h, in.safe_x, in.safe_y,
+		in.portrait_game, o.w, o.h, o.rect_x, o.rect_y, o.rect_w,
+		o.rect_h);
 	modern_window_size(o.w, o.h, o.menu_w, o.menu_h);
 	gfx_set_present_rect(o.rect_x, o.rect_y, o.rect_w, o.rect_h);
 	/* Map the pointer through the same rectangle. */
@@ -229,6 +247,12 @@ int display_fit_menu_box(float mw, float mh, float out[4], float info[12])
 	memset(&c, 0, sizeof c);
 	c.win_w = (float)g_last.win_w, c.win_h = (float)g_last.win_h;
 	SDL_Rect safe;
+#ifdef __ANDROID__
+	extern int touch_dual_on(void);
+	if (touch_dual_on()) /* the handheld's top screen: bars hidden, no notch, the whole of it */
+		safe = (SDL_Rect){ 0, 0, 0, 0 };
+	else
+#endif
 	if (SDL_GetWindowSafeArea(g_window, &safe) && safe.w > 0 && safe.h > 0)
 		c.safe_x = (float)safe.x / g_coords,
 		c.safe_y = (float)safe.y / g_coords,

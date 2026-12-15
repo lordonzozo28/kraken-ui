@@ -715,6 +715,7 @@ local function start_frame()
 end
 
 local names_tick = 29;
+local dual_gear_at = nil;   -- two screens: when the Gear Builder was opened from the lower screen
 ashita.events.register('d3d_present', 'fullui_present', function ()
     K.tick();
     G.frame_begin();   -- (hot-heat) the party / alliance read once this frame, until the strip is drawn (G.frame_end)
@@ -735,6 +736,14 @@ ashita.events.register('d3d_present', 'fullui_present', function ()
             if (session and Drive.drop) then pcall(Drive.drop, 'a game menu session'); else pcall(Drive.stop, 'Full UI off'); pcall(Drive.step); end
         end
         G.frame_end(); return;
+    end
+    -- two screens (the Thor): the lower screen's Kraken sheet asked for the Gear Builder. Full UI is on only while
+    -- the page is open; closed, the host goes back to the game's own view.
+    if (xi and xi.panel and xi.panel.dual_gear) then
+        if (xi.panel.dual_gear(0)) then pcall(Float.open, 'Gear Builder', ctx); dual_gear_at = os.clock(); end
+        if (dual_gear_at ~= nil and Float.pop ~= 'Gear Builder' and os.clock() - dual_gear_at > 1) then
+            dual_gear_at = nil; xi.panel.dual_gear(1);
+        end
     end
     -- (fullui-driver) the menu driver's step, what it learns by watching, and the fallback telemetry: each frame
     drive_sync();

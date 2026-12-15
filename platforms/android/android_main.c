@@ -245,6 +245,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char **argv)
 	 * button, is Escape (host/touch.c). It never ends the activity.
 	 */
 	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+	/* the game keeps running with the screen off or another app in front (GameActivity's KeepAlive
+	 * holds the CPU and Wi-Fi), drawing nothing, as iOS's lock stay; FFXI_LOCK_STAY=0 pauses it */
+	{
+		const char *ls = getenv("FFXI_LOCK_STAY");
+		SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE,
+			    ls && *ls == '0' ? "1" : "0");
+	}
 	SDL_SetMainReady();
 	for (int i = 1; i < argc; i++) {
 		const struct AndroidTest *test = android_test(argv[i]);

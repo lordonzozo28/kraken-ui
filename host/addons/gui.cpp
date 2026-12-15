@@ -4293,6 +4293,9 @@ extern "C" void xi_panel_frame(void)
 
 /* From overlay(), on the present's path: the panel's frame into its target, then handed to the back
  * end; the back buffer is the target again after. */
+#if defined(__ANDROID__)
+extern "C" void android_pad_pixels(const void *argb, int w, int h); /* android_overlay.c */
+#endif
 static void panel_render(GfxTex *bb)
 {
 #if defined(__APPLE__) /* iOS: the band; macOS: the bands' window (host/bandwin.c) */
@@ -4370,6 +4373,38 @@ static void panel_render(GfxTex *bb)
 		gfx_set_glass(gl, n, g_glass_sigma * k, g_glass_sat,
 			      g_glass_bright);
 	}
+#elif defined(__ANDROID__)
+	/* the handheld's second screen (GameActivity's PadScreen): the panel's target read back (a frame or
+	 * two late, never waiting) and its pixels handed to the view there; nothing over the game */
+	if (!g_panel_ready || !g_panel_ctx || xi_headless) {
+		android_pad_pixels(NULL, 0, 0);
+		return;
+	}
+	uint32_t w = (uint32_t)g_panel_shown_w, h = (uint32_t)g_panel_shown_h;
+	if (!g_panel_tex || g_panel_tw != w || g_panel_th != h) {
+		if (g_panel_tex)
+			gfx_tex_destroy(g_panel_tex);
+		g_panel_tex = gfx_tex_create(GFX_TEX_2D, 21 /* A8R8G8B8 */, w,
+					     h, 1, GFX_USE_RT);
+		g_panel_tw = w, g_panel_th = h;
+	}
+	if (!g_panel_tex)
+		return;
+	gfx_set_targets(g_panel_tex, 0, 0, NULL);
+	uint32_t vp[6] = { 0, 0, w, h, 0, 0 };
+	float one = 1.0f;
+	memcpy(&vp[5], &one, 4);
+	gfx_clear(0, NULL, 1 /* D3DCLEAR_TARGET */, PANEL_BG, 1.0f, 0, vp);
+	draw_setup(w, h);
+	ImGuiContext *main = ImGui::GetCurrentContext();
+	ImGui::SetCurrentContext(g_panel_ctx);
+	render_draw_data(ImGui::GetDrawData(), w, h);
+	ImGui::SetCurrentContext(main);
+	gfx_set_targets(bb, 0, 0, NULL);
+	static std::vector<uint32_t> px;
+	px.resize((size_t)w * h);
+	gfx_tex_read_async(g_panel_tex, 0, 0, px.data(), w * 4);
+	android_pad_pixels(px.data(), (int)w, (int)h);
 #else
 	(void)bb;
 #endif

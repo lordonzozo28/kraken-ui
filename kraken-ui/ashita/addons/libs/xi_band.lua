@@ -76,8 +76,40 @@ function K.float_bare()
     local ok, on = pcall(f);
     return ok and on == true;
 end
+-- A screen of its own (the Thor's lower one): one right-hand column, the worn gear at its top, the
+-- Status box under it, and a foot left clear for the screen's two round buttons.
+function K.dual()
+    local f = xi and xi.panel and xi.panel.dual;
+    if (f == nil) then return false; end
+    local ok, on = pcall(f);
+    return ok and on == true;
+end
+function K.stats_button(sx, y, col, h)
+    imgui.SetCursorScreenPos({ sx, y });
+    if (imgui.InvisibleButton('##xi_stats_box', { col, h })) then
+        local ddx, ddy = v2(imgui.GetMouseDragDelta(0, 0));
+        if (math.abs(ddx) < 12 and math.abs(ddy) < 12) then
+            K.haptic('tick');
+            XS.refresh();
+            if (type(K.stats_tap) == 'function') then pcall(K.stats_tap); end
+        end
+    end
+end
+function K.equip_stack(dl, x, y, w, h)
+    local s = math.floor(math.min(h / 4, (w * 0.30) / 4));
+    local left = XQ.draw(dl, x, y, w, s * 4);
+    if (left == w or XS == nil or not XS.on) then return left; end
+    local col = s * 4;
+    local sy = y + col + 6;
+    local sh = h - col - 6 - math.floor(col * 0.56);
+    if (sh < 60) then return left; end
+    XS.draw(dl, x + w - col, sy, col, sh);
+    K.stats_button(x + w - col, sy, col, sh);
+    return left;
+end
 function K.equip(dl, x, y, w, h)
     if (K.float_bare()) then return w; end
+    if (K.dual() and XQ ~= nil and XQ.on) then return K.equip_stack(dl, x, y, w, h); end
     if (XQ ~= nil) then w = XQ.draw(dl, x, y, w, h); end
     if (XS == nil or not XS.on) then return w; end
     local col = math.floor((w - 4 * 4) / 5);
@@ -978,6 +1010,9 @@ function K.draw_band(w, h, st, pages, o)
     imgui.SetWindowFontScale(0.62); K.font_scale = 0.62;
     if (st == nil or #pages == 0) then imgui.TextDisabled(K.name .. ': waiting for the game.'); return; end
     if (LY ~= nil) then   -- (layout) the page editor while open; else your layout of the band's pages
+        if (K.dual() and xi.panel.dual_edit ~= nil and xi.panel.dual_edit()) then   -- the Kraken sheet's "Edit band"
+            if (LY.editing) then pcall(LY.close); else pcall(LY.open, K); end
+        end
         if (LY.editing) then
             local okE, errE = pcall(LY.draw_editor, K, w, h, st, pages);
             if (not okE) then LY.editing = false; K.msg('page editor: ' .. tostring(errE)); end
@@ -986,7 +1021,7 @@ function K.draw_band(w, h, st, pages, o)
         local okL, lp = pcall(LY.pages, K, pages, st);
         if (okL and type(lp) == 'table' and #lp > 0) then pages = lp; end
     end
-    if (not XL.on() and not XL.fan()) then   -- portrait: four across, the Status box in the fifth column
+    if (not XL.on() and not XL.fan() and not K.dual()) then   -- portrait: four across, the Status box in the fifth column
         local okf, fitted = pcall(K.fit_pages, pages, st);
         if (okf and fitted ~= nil and #fitted > 0) then pages = fitted; end
     end
@@ -1216,14 +1251,40 @@ function K.spec_row(dl, idp, x, y, w, h, specs, st, slots)
     end
 end
 
--- a page drawn from three rows of specs (each row a list, or a function (st) -> list)
-function K.spec_page(name, rows)
-    return { name = name, rows = rows, draw = function (dl, x, y, w, rh, st)
+-- A page's three rows of specs (each row a list, or a function (st) -> list), slots across.
+-- A screen of its own (K.dual): the same tiles in their order, K.DUAL_COLS across and as many rows
+-- as that takes, so each is wide and short: a bigger target, its name whole.
+K.DUAL_COLS = 3;
+function K.spec_rows(dl, name, rows, x, y, w, rh, st, slots)
+    if (not K.dual()) then
         for r = 1, 3 do
             local specs = rows[r];
             if (type(specs) == 'function') then specs = specs(st); end
-            if (specs ~= nil) then K.spec_row(dl, ('##%s_r%d_'):format(name, r), x, y + (r - 1) * (rh + 4), w, rh, specs, st); end
+            if (specs ~= nil) then K.spec_row(dl, ('##%s_r%d_'):format(name, r), x, y + (r - 1) * (rh + 4), w, rh, specs, st, slots); end
         end
+        return;
+    end
+    local cols, gap = K.DUAL_COLS, 6;
+    local cells = {};
+    for r = 1, 3 do
+        local specs = rows[r];
+        if (type(specs) == 'function') then specs = specs(st); end
+        for i, t in ipairs(specs or {}) do
+            if (i > (slots or 5)) then break; end
+            cells[#cells + 1] = { t = t, id = ('##%s_r%d_%d'):format(name, r, i) };
+        end
+    end
+    local n = math.max(4, math.ceil(#cells / cols));
+    local ch = math.floor((3 * rh + 8 - (n - 1) * gap) / n);
+    local at = K.row(x, w, cols, gap);
+    for i, c in ipairs(cells) do
+        local tx, tw = at((i - 1) % cols + 1, 1);
+        K.spec_tile(dl, c.id, tx, y + math.floor((i - 1) / cols) * (ch + gap), tw, ch, c.t, st);
+    end
+end
+function K.spec_page(name, rows)
+    return { name = name, rows = rows, draw = function (dl, x, y, w, rh, st)
+        K.spec_rows(dl, name, rows, x, y, w, rh, st);
     end };
 end
 

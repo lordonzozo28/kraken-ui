@@ -2424,11 +2424,21 @@ DENSE_PAGE = function (dl, i, x, y, w, rh, s)
     local at = row(x, w, 8, gap);
     local hot = burst_names(s);
     local rows = dense_rows(i, s);
+    -- A screen of its own: each row of eight as two rows of four, so a tile is wide and short.
+    local dual = KB.dual ~= nil and KB.dual();
+    local dh = math.floor((3 * rh + 2 * gap - 5 * 6) / 6);
+    if (dual) then at = row(x, w, 4, 6); end
     for r = 1, 3 do
         for c = 1, 8 do
             local cell = rows[r] and rows[r][c] or nil;
             local tx, tw = at(c);
             local ty = y + (r - 1) * (rh + gap);
+            local rh = rh;
+            if (dual) then
+                tx, tw = at((c - 1) % 4 + 1);
+                ty = y + ((r - 1) * 2 + (c > 4 and 1 or 0)) * (dh + 6);
+                rh = dh;
+            end
             if (cell == nil or (cell.ma ~= nil and not U.can_cast(cell.ma))) then
                 if (XL.active()) then XL.cell(); end   -- landscape: the empty cell keeps its place too
             else

@@ -895,6 +895,8 @@ typedef struct GfxTouchShape {
 #define GFX_TOUCH_MAX \
 	64 /* a portrait phone's panel: the macro row, both sticks; (hot-art) the strip's strokes */
 void gfx_set_touch_shapes(const GfxTouchShape *shapes, int n);
+/* Android: the same, for the pad on a second screen (its pixels) */
+void gfx_set_pad_shapes(const GfxTouchShape *shapes, int n);
 /* iOS's Metal: GFX_TOUCH_ART's picture art (GFX_ART_*), RGBA (straight alpha), copied; elsewhere nothing */
 void gfx_set_art(int art, const uint8_t *rgba, int w, int h);
 /* iOS's Metal: a job skin's colours for the touch controls drawn as shapes (menus' pills, buttons):
