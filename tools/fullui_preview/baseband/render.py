@@ -69,7 +69,7 @@ def draw_tile(img, d, x, y, t, imap, cache, fonts):
     name = t['n']
     pic = icon_for(name, imap, cache) if t['t'] != 'ra' else None
     if pic is None and t['t'] == 'ra':
-        pic = icon_for('Ranged Attack', imap, cache)
+        pic = icon_for('ra', imap, cache)
     edge = {'ws': (255, 207, 107), 'pet': (120, 220, 255),
             'ra': (255, 207, 107)}.get(t['t'], (90, 104, 150))
     if t.get('sp'):
