@@ -1,19 +1,37 @@
 # Kraken UI
 
-A touch interface for FINAL FANTASY XI on iPhone and iPad, built on
-[XI on Anything](https://github.com/ff-on-anything/xi-on-anything). It was made on an iPhone Duo
-(folding phone) and an iPad. It works on a regular iPhone too.
-
-Kraken UI is two parts:
-
-- **App changes** in this fork's `host/` folder. They add the on-screen controls, the Kraken UI menu,
-  the layer Full UI draws on, phone and iPad layouts, a controller remap, and the lock-screen keepalive.
-  You build the app from this fork the same way you build XI on Anything.
-- **Add-ons** in `kraken-ui/ashita/addons`. These are Ashita-style Lua add-ons that run on
-  XI on Anything's add-on host: Full UI, the bands, the readout and trust sets.
+A touch interface for FINAL FANTASY XI, built on
+[XI on Anything](https://github.com/ff-on-anything/xi-on-anything). It runs on iPhone and iPad,
+and on Android handhelds with two screens like the **AYN Thor**. It was made on an iPhone Duo
+(folding phone), an iPad and a Thor. It works on a regular iPhone too.
 
 It sends nothing to the game server that the game itself wouldn't send. There's no automation and
 no botting, and it doesn't change the game files.
+
+## What you get
+
+- **Three play modes** behind one menu: full touch, a classic on-screen controller, or the plain
+  game for a Bluetooth controller. See [The three modes](#the-three-modes).
+- **Bands**: swipeable pages of big tiles for your weapon skills, abilities and spells, with
+  recast timers, TP glow, skillchain closers and magic burst prompts. The
+  [base band](#base-band-every-job-no-setup) sets itself up for every job.
+- **Full UI**: the game's menus redrawn for touch. A party rail, targets, chat and bags, plus
+  pages for Items, Equipment, Map, Magic, Party, Merits, Records of Eminence, Synthesis, Travel,
+  Treasure, Macros and Config. Shops, the auction house, trades and NPC choices open as touch
+  windows, and a search finds any page, item or spell.
+- **Gear Builder**: pick and compare gear for a set by touch.
+- **Trust sets**: save groups of Trusts and call them with one tap.
+- **Readout**: your target, its distance and HP, the open skillchain and your last hit.
+- **Keeps you connected**: the game stays online with the screen locked (iPhone, iPad) or closed
+  (Thor).
+
+Kraken UI is two parts:
+
+- **App changes** in this fork's `host/` and `platforms/` folders: the on-screen controls, the
+  Kraken UI menu, the layer Full UI draws on, phone, iPad and two-screen layouts, a controller
+  remap, and the keepalive. You build the app from this fork the same way you build XI on Anything.
+- **Add-ons** in `kraken-ui/ashita/addons`. These are Ashita-style Lua add-ons that run on
+  XI on Anything's add-on host: Full UI, the bands, the readout and trust sets.
 
 ## The three modes
 
@@ -33,6 +51,30 @@ Touch the screen and it comes back. Connecting a controller never switches modes
 
 Typed commands do the same things: `/ui` lists the modes, `/ui touch`, `/ui pad` and `/ui game`
 switch, and `/ui menu` opens the menu.
+
+## AYN Thor and other two-screen handhelds
+
+On an Android handheld with a second screen, Kraken UI splits the game across both.
+
+- **Top screen:** the game, edge to edge, as it looks on a PC. Its picture stays above the
+  navigation bar.
+- **Bottom screen:** your bands and Full UI's pages, with the Status box at the right.
+- **Kraken button** (bottom right corner): opens the Kraken sheet. It has big tiles for Trusts, quick
+  actions, Edit band, Gear builder and bands on or off. The Kraken UI menu opens here too.
+- **Keyboard button** (left of the Kraken button): opens the game's chat line and the keyboard.
+- **Sign-in:** when the game asks for your one-time password, the bottom screen shows a number pad.
+- **Stays connected** when you close the Thor or switch apps.
+
+The controller keeps driving the game the whole time: a touch on the bottom screen never takes it
+away. Full UI's Touch mode is not offered here, since the game always has the top screen.
+
+To set it up:
+
+1. Build and install the Android app from this fork (see
+   [docs/platforms/android.md](../docs/platforms/android.md)).
+2. On a Windows PC with `adb`, plug in the Thor and run `tools\thor_addons.ps1`. It copies the
+   add-ons over and turns them on. They load the next time the game starts. It takes Ashita's own
+   libraries from `C:\Ashita\addons`; pass `-Ashita <folder>` if yours are elsewhere.
 
 ## Base band: every job, no setup
 
@@ -62,6 +104,7 @@ too.
    [docs/platforms](../docs/platforms)). Upstream's iOS steps work unchanged.
 2. Copy the folders in `kraken-ui/ashita/addons` into the app's `ashita/addons` folder (see
    [docs/addons.md](../docs/addons.md) for where that is).
+   On the Thor, `tools\thor_addons.ps1` does this step for you.
 3. Start the game. Full UI loads with the other add-ons. Hold three fingers on the screen to pick
    a mode.
 
