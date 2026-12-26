@@ -55,9 +55,9 @@ ROWS = [
     ('tuvwxyz{', [(1, 5), (8, 15), (18, 24), (28, 34), (40, 47), (51, 57),
                   (61, 67), (71, 76)]),  # s7
     ('\u00fb\u00e9\u00a9', [(190, 203), (210, 222), (229, 248)]),  # acc
-    ('/0123456789AB', [(4, 21), (20, 31), (41, 49), (56, 71),
-                       (77, 90), (96, 110), (116, 130), (136, 149), (158, 170),
-                       (175, 188), (195, 208), (213, 227), (236, 251)]),  # n0
+    ('0123456789AB', [(20, 31), (41, 49), (56, 71), (77, 90), (96, 110),
+                      (116, 130), (136, 149), (158, 170), (175, 188),
+                      (195, 208), (213, 227), (236, 251)]),  # n0
     ('CDEFGHIJKLMN', [(5, 19), (27, 43), (50, 64), (70, 84), (90, 105),
                       (112, 129), (135, 142), (148, 161), (168, 184),
                       (188, 199), (208, 225), (234, 251)]),  # n1
@@ -97,6 +97,10 @@ SLANT = 0.2
 
 # Pieces that are not in the rows above: (text, x0, x1, baseline, cap)
 SMALL_EXTRA_TEXT = [('}', 93, 98, 101, 9)]
+# The big '/' is shorter than the letters' own would be: the game's cuts of '0'
+# (from x 16) and 'C' (from y 155) start beside it, and what reaches into them
+# shows as a mark next to every 0 and over every C.
+NAME_EXTRA_TEXT = [('/', 3, 12, 150, 18)]
 SMALL_DIGITS = [(x0, x1) for x0, x1 in [(21, 26), (32, 35), (41, 46), (
     51, 56), (61, 66), (71, 76), (81, 86), (91, 96), (101, 106), (111, 116)]]
 BIG = [('0', 131, 151, 36), ('1', 160, 172, 36), ('2', 178, 200, 36),
@@ -195,10 +199,14 @@ def coverage(k):
     for r, (chars, xs) in enumerate(ROWS):
         base, cap = ROW_STYLE[r]
         style = NAME_STYLE if r >= 8 else SMALL_STYLE
+        # a letter reaching into the next one's box shows beside it in the game
+        assert all(a[1] <= b[0] for a, b in zip(xs, xs[1:])), chars
         for ch, (x0, x1) in zip(chars, xs):
             put(style, *glyph(k, ch, x0, x1, base, cap))
     for t, x0, x1, base, cap in SMALL_EXTRA_TEXT:
         put(SMALL_STYLE, *glyph(k, t, x0, x1, base, cap))
+    for t, x0, x1, base, cap in NAME_EXTRA_TEXT:
+        put(NAME_STYLE, *glyph(k, t, x0, x1, base, cap))
     for i, (x0, x1) in enumerate(SMALL_DIGITS):
         put(SMALL_STYLE, *glyph(k, str(i), x0, x1, 114, 6))
         put(SMALL_STYLE, *glyph(k, str(i), x0, x1, 126, 8))

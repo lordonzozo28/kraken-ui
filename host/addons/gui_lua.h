@@ -41,6 +41,9 @@ void xi_gui_lua_forget_state(lua_State *L);
 int xi_gui_lua_visible(void);
 void xi_gui_lua_set_visible(int visible);
 
+/* Pushes an ImFont* (as imgui.GetFont() would give it), nil for NULL. */
+int xi_gui_lua_push_font(lua_State *L, void *font);
+
 /* 1 between the host's NewFrame and Render. Defined in gui.cpp. */
 int xi_gui_in_frame(void);
 

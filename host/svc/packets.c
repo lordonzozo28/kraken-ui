@@ -327,7 +327,7 @@ static void record_last(int outgoing, const uint8_t *buf, size_t size)
 
 static uint8_t g_pbuf[2][0x4000];
 
-static void (*g_taps[4])(const uint8_t *p,
+static void (*g_taps[8])(const uint8_t *p,
 			 size_t n); /* xi_packet_tap's: cexi.c's, host64.c's */
 static unsigned int g_ntaps;
 

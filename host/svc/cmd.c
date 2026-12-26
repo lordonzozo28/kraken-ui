@@ -45,6 +45,7 @@
 #include "events.h"
 #include "keys.h"
 #include "plat.h"
+#include "../modern.h"
 #include "xi.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -375,6 +376,52 @@ static int host_command(const char *line)
 	if (!n)
 		return 0;
 	const char *c = w[0];
+	if (!strcasecmp(c, "fullui")) {
+		/* Full UI, phase 0 (modern.c): on, both (the interface on the picture too) or off; never saved */
+		const char *a = n > 1 ? w[1] : "";
+		/* (round 12) what the host does not own is the fullui addon's (chat, find, pins, confirm, safe, check...):
+         * passed on, never eaten here (round 11's /fullui confirm never reached it) */
+		if (a[0] && strcasecmp(a, "on") && strcasecmp(a, "both") &&
+		    strcasecmp(a, "off") && strcasecmp(a, "layout") &&
+		    strcasecmp(a, "pad"))
+			return 0;
+		if (!strcasecmp(
+			    a,
+			    "layout")) /* /fullui layout float | band: floating elements over a taller picture, or the band */
+		{
+			const char *b = n > 2 ? w[2] : "";
+			if (!strcasecmp(b, "float") || !strcasecmp(b, "band"))
+				modern_fullui_layout_set(
+					!strcasecmp(b, "float"));
+			chatf("fullui layout: %s (/fullui layout float | band)",
+			      modern_fullui_floating() ? "float" : "band");
+			return 1;
+		}
+		if (!strcasecmp(
+			    a,
+			    "pad")) /* /fullui pad ios | art: the pad's look while Full UI is on (ios, the default: iOS's native look; art: the crystal / job art) */
+		{
+			const char *b = n > 2 ? w[2] : "";
+			if (!strcasecmp(b, "ios") || !strcasecmp(b, "art"))
+				modern_fullui_pad_set(!strcasecmp(b, "ios"));
+			chatf("fullui pad: %s (/fullui pad ios | art)",
+			      modern_fullui_pad_ios() ? "ios" : "art");
+			return 1;
+		}
+		int m = !strcasecmp(a, "on")   ? 1 :
+			!strcasecmp(a, "both") ? 2 :
+			!strcasecmp(a, "off")  ? 0 :
+						 -1;
+		if (m >= 0)
+			modern_fullui_set(m);
+		int now = modern_fullui();
+		chatf("fullui: %s%s",
+		      now == 2 ? "both" :
+		      now      ? "on" :
+				 "off",
+		      m < 0 ? " (/fullui on | both | off)" : "");
+		return 1;
+	}
 	if (!strcasecmp(c, "exec")) {
 		if (n < 2 || !xi_exec_script(w[1], dbl ? -1 : XI_KIND_ASHITA))
 			if (n < 2 || !xi_exec_script(w[1], -1))

@@ -1,0 +1,26 @@
+xi_ui_game.lua	local VANA_BASE = 0x3C307D70;
+xi_ui_game.lua	if (raw == nil or raw == 0x7FFFFFFF or raw == 0) then return nil; end
+xi_ui_game.lua	while (remain < -2147483648) do remain = remain + 0xFFFFFFFF; end
+xi_ui_map.lua	K.image(dl, zm.image, cx - R, cy - R, 2 * R, 2 * R, K.rgba(255, 255, 255, 235), R, uv0, uv1);
+xi_ui_map.lua	K.circle(dl, cx, cy, R, K.rgba(0, 0, 0, 70));
+xi_ui_map.lua	K.circle(dl, cx, cy, R, K.rgba(255, 255, 255, 30), false, 1);
+xi_ui_map.lua	K.circle(dl, cx, cy, R * 0.5, K.rgba(255, 255, 255, 22), false, 1);
+xi_ui_map.lua	K.circle(dl, cx, cy, R * 0.2, K.rgba(255, 255, 255, 18), false, 1);
+xi_ui_map.lua	K.line(dl, cx - R, cy, cx + R, cy, K.rgba(255, 255, 255, 14), 1);
+xi_ui_map.lua	K.line(dl, cx, cy - R, cx, cy + R, K.rgba(255, 255, 255, 14), 1);
+xi_ui_map.lua	K.circle(dl, px, py, rad + 1.5, K.rgba(0, 0, 0, 120));
+xi_ui_map.lua	K.circle(dl, cx, cy, 11, K.rgba(255, 255, 255, 30));
+xi_ui_menu.lua	local BROWN = K.rgba(172, 132, 92);
+xi_ui_moments.lua	local mid = K.rgba(0, 0, 0, 135 * e);
+xi_ui_moments.lua	local none = K.rgba(0, 0, 0, 0);
+xi_ui_moments.lua	tracked(dl, W * 0.5 + 1, y + 1.5, size, K.rgba(0, 0, 0, 160 * e), name, 'semibold', track);
+xi_ui_moments.lua	local gold = K.rgba(230, 196, 120, 220 * e);
+xi_ui_moments.lua	local red = K.rgba(255, 59, 48, 70 * e);
+xi_ui_moments.lua	local none = K.rgba(255, 59, 48, 0);
+xi_ui_moments.lua	K.rect(dl, x, y, cw, ch, K.rgba(48, 209, 88, 40 * e), ch * 0.5);
+xi_ui_targeting.lua	return K.rgba(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t, a1 + (a2 - a1) * t);
+xi_ui_trusts.lua	if (i > 1 and (m.sid or 0) >= 0x01000000) then names[#names + 1] = norm(m.name); end
+xi_ui_trusts.lua	A.image(dl, ref, cx - r, cy - r, 2 * r, 2 * r, r, dim and K.rgba(255, 255, 255, 96) or nil);
+xi_ui_trusts.lua	if (pressed) then K.rect(dl, cx, cy, cw, CARD_H, K.rgba(0, 0, 0, 50), 16); end
+xi_ui_trusts.lua	K.text_c(dl, fx - tw_ * 0.5, fy - fr - 8, tw_, 10, K.rgba(0, 0, 0), 'OUT', 'bold');
+xi_ui_trusts.lua	K.circle(dl, fx, fy, fr, K.rgba(0, 0, 0, 120));

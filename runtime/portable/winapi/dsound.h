@@ -47,3 +47,21 @@ int xi_audio_output_dropped(void);
 /* From the main thread (user32's pump, user32_pump_hook): a [dsound] line every 10 s when something changed. On the Switch
  * always, elsewhere with FFXI_AUDIO_STATS=1. */
 void dsound_report(void);
+
+/* Pauses (1) or resumes (0) the game's audio output device. */
+void dsound_pause_output(int pause);
+/* iPhone (ios_hinge.m): the output muted (0) or heard (1) with the stream still running; opened again
+ * after iOS resets its media services */
+void dsound_set_gain(float gain);
+void dsound_reopen_output(void);
+/* The player's Mute (kept across launches, sound.txt in the app's data folder), on top of the gain above */
+int dsound_muted(void);
+void dsound_set_muted(int muted);
+/* A hush for a while on top of both, 0 (silent) to 1, never kept: the iPhone's login cover */
+void dsound_set_hush(float level);
+float dsound_hush(void); /* (r17j) the hush now (1: none) */
+/* The output's callbacks so far: when it stops advancing, the output has stopped */
+unsigned dsound_output_ticks(void);
+int dsound_output_open(void);
+/* The output closed and opened again from scratch (Sound reset); 1 when it is open */
+int dsound_reset_output(void);

@@ -44,7 +44,7 @@ APP_NAME = 'XI on Anything'
 APP_ID = 'com.rubymatrix.xionanything'
 LIBS = ('sdl3-ios', 'mbedtls', 'luajit', 'imgui', 'luasocket', 'lfs', 'sqlite')
 # Security: the sign-in's saved passwords; CoreText: the touch controls' labels (gfx_metal.m)
-FRAMEWORKS = ['Metal', 'QuartzCore', 'Foundation', 'Security', 'CoreText', 'CoreGraphics']
+FRAMEWORKS = ['Metal', 'QuartzCore', 'Foundation', 'Security', 'CoreText', 'CoreGraphics', 'UIKit']
 ENTITLEMENTS = {
     'com.apple.developer.kernel.extended-virtual-addressing': True,
     'com.apple.developer.kernel.increased-memory-limit': True,
@@ -223,7 +223,7 @@ def host(t, embed=False, split=False):
     device_objs = t.compile([s for s in device if s != 'host/host64.c'], 'host', ours)
     if 'host/host64.c' in device:
         device_objs += t.compile(['host/host64.c'], 'host64', ours + ['-Dmain=xi_host_main'])
-    objs += t.compile(['platforms/ios/ios_main.c', 'host/touch.c', 'host/display_fit.c'], 'embed' if embed else 'entry',
+    objs += t.compile(['platforms/ios/ios_main.c', 'host/touch.c', 'host/display_fit.c', 'host/lockstay_ios.m', 'host/ios_hinge.m', 'host/ios_compose.m', 'host/ios_native.m'], 'embed' if embed else 'entry',
                       ours + (['-DXI_IOS_EMBED'] if embed else []))  # iOS only
     fw = sum((['-framework', f] for f in FRAMEWORKS), [])
     # the upscaler (iOS 16 on), where the SDK has it: Xcode 27's simulator SDK has none (gfx_metal.m does without)
@@ -640,12 +640,21 @@ def info_plist(t):
         'MinimumOSVersion': MIN_IOS,
         'UIDeviceFamily': [1, 2],
         'LSRequiresIPhoneOS': True,
-        'UIRequiresFullScreen': True,
+        # No UIRequiresFullScreen: iOS letterboxes an app that sets it on a
+        # large screen (an iPhone Duo opened) and holds it to one orientation.
+        'UIApplicationSceneManifest': {'UIApplicationSupportsMultipleScenes': False},
+        # The game's sound keeps the app running when switched away, so its
+        # connection to the game's servers does not time out.
+        'UIBackgroundModes': ['audio'],
         'UIStatusBarHidden': True,
         'UILaunchScreen': {},
-        'UISupportedInterfaceOrientations': ['UIInterfaceOrientationLandscapeLeft',
+        # Upright too: the game on top and the controls under it (a
+        # foldable's cover screen, one-handed play).
+        'UISupportedInterfaceOrientations': ['UIInterfaceOrientationPortrait',
+                                             'UIInterfaceOrientationLandscapeLeft',
                                              'UIInterfaceOrientationLandscapeRight'],
-        'UISupportedInterfaceOrientations~ipad': ['UIInterfaceOrientationLandscapeLeft',
+        'UISupportedInterfaceOrientations~ipad': ['UIInterfaceOrientationPortrait',
+                                                  'UIInterfaceOrientationLandscapeLeft',
                                                   'UIInterfaceOrientationLandscapeRight'],
         # the player copies the game folder in with the Files app or Finder (docs/platforms/ios-dev.md)
         'UIFileSharingEnabled': True,
@@ -688,6 +697,10 @@ def app(t, a):
         run(['xcrun', 'strip', '-S', '-x', os.path.join(bundle, APP_NAME)])
     shutil.copy(os.path.join(ROOT, 'assets', 'ffxi.reg'), bundle)
     shutil.copytree(os.path.join(ROOT, 'assets', 'textures'), os.path.join(bundle, 'textures'))
+    # the touch pad's and the band's art (gfx_metal.m, gui.cpp): assets/crystal/README.md
+    shutil.copytree(os.path.join(ROOT, 'assets', 'crystal'), os.path.join(bundle, 'crystal'),
+                    ignore=shutil.ignore_patterns('*.md'))
+    build_posix.bundle_jobskins(os.path.join(bundle, 'crystal'))
     if a.wallpaper:  # behind the black bars (platforms/ios/ios_main.c): PNG or JPEG, anything else as a PNG
         src, ext = os.path.expanduser(a.wallpaper), os.path.splitext(a.wallpaper)[1].lower()
         if ext in ('.png', '.jpg', '.jpeg'):

@@ -84,3 +84,16 @@ void input_hold_pads(int hold);
 void input_prefer_pad(uint32_t id);
 int input_pad_state(int index, PadState *out);
 const char *input_pad_name(int index);
+
+/* (fullui-pad) A real controller's face buttons by position and its own remap (padface.h), saved by its name
+ * in a file (<data dir>/controllers.txt), read at the start. The Touch Controller's pad is never changed. */
+struct PadCfg;
+void input_pad_config_load(const char *path);
+/* the first connected controller that is not ours (the touch controls'), its name; NULL when there is none */
+const char *input_pad_real_name(void);
+/* name's settings (its saved ones, else the defaults), and the layout its face buttons are read with now
+ * (PADFACE_POSITION or _LABELS: the choice, or padface_auto's) */
+int input_pad_config(const char *name, struct PadCfg *out);
+int input_pad_face_now(const char *name);
+/* name's settings kept (the defaults: forgotten) and the file written */
+void input_pad_config_set(const struct PadCfg *c);

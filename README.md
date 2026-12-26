@@ -1,3 +1,7 @@
+> **This is Kraken UI**, a touch layer for XI on Anything on iPhone, iPad and two-screen Android handhelds like the AYN Thor: three play modes, one menu, bands for every job, touch menus and a matte black on-screen pad with 3D sticks. Start with the [Kraken UI README](kraken-ui/README.md), or build your own with your AI using the [prompt packs](https://github.com/lordonzozo28/kraken-ui-packs).
+>
+> Kraken UI is free, with nothing held back. If you'd like to say thanks: [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Kraken%20UI-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/lordonzozo)
+
 <a href="https://discord.gg/4vUKPgyvEp"><img src="docs/images/discord_banner_watercolor.webp" alt="XI on Anything: join the community on Discord"></a>
 
 # XI on Anything

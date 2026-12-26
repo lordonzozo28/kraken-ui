@@ -1,0 +1,12 @@
+# Full UI, phase 0 (tests/fullui_test.sh): fulluitest in the harness; the chat command turns it on and off.
+frames 1
+load fulluitest
+frames 2
+command //fu
+command /fullui both
+frames 1
+command //fu
+command /fullui off
+frames 1
+command //fu
+unload fulluitest

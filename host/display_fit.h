@@ -14,6 +14,12 @@ typedef struct DisplayIn {
 	float ui_points; /* points per interface pixel the player wants */
 	double max_pixels; /* the back buffer's budget */
 	float ui_scale; /* buffer pixels per UI pixel; 0 for the fit */
+	/*
+	 * A split window (portrait, or a foldable half open like a laptop):
+	 * the share of the safe area's height the game takes, at its top; the
+	 * rest is a panel for the touch controls. 0 for the whole safe area.
+	 */
+	float portrait_game;
 } DisplayIn;
 
 typedef struct DisplayOut {
@@ -45,3 +51,37 @@ void display_fit_frame(void);
  * from modern.cfg.
  */
 void display_fit_scale(float scale);
+/* A portrait window's split (FFXI_PORTRAIT_GAME, default 0.5): the share of the safe area's height the
+ * game is presented in, at its top. touch.c lays its controls out in the panel below it. */
+float display_fit_portrait_game(void);
+/* A foldable's hinge (host/ios_hinge.m: UIHingeInteraction): 0 unknown or none, 1 closed, 2 partly
+ * open, 3 fully open; its angle in radians. */
+void display_fit_hinge(int status, float angle);
+/* Half open in a landscape window ("laptop": the fold across the screen's middle): the game above the
+ * fold, the touch controls below it. */
+int display_fit_laptop(int win_w, int win_h);
+/* Where a split window's panel for the touch controls starts, in points (the game above it): portrait,
+ * display_fit_portrait_game of the safe area under its top; a laptop, the fold. 0: no split (the game
+ * fills the safe area). safe_y is the safe area's top. */
+float display_fit_panel_top(int win_w, int win_h, float safe_y);
+/* the split as it is without Full UI's floating layout (touch.c lays the pad out from it), and that
+ * layout's floor: the picture down to there (points; 0 as before) while the keyboard is down */
+float display_fit_panel_top_base(int win_w, int win_h, float safe_y);
+/* (round 15) turned, typing in Full UI's drawer model: the picture's foot above the compose bar (points), else 0 */
+float display_fit_land_floor(int win_w, int win_h);
+void display_fit_set_floor(float pt);
+/* (strip) Touch Controller turned (touch.c layout_strip): the strip's height along the foot, points (0: none, the
+ * picture the whole window as before); the picture above it (display_fit_land_floor) */
+void display_fit_set_strip(float pt);
+float display_fit_strip(void);
+/* iOS's keyboard (host/ios_hinge.m): its height over the window in points, 0 when it is down. While it
+ * is up a portrait window's game is shorter, the touch controls between it and the keyboard. */
+void display_fit_set_keyboard(float height);
+float display_fit_keyboard(void);
+/* (12-11h) Full UI on: where the game's whole interface (the menus' target, mw x mh) goes: x0 y0 x1 y1, fractions of the
+ * back buffer, fitted uniformly into the safe area with the phone's floors (host/fu_safebox.h). 0: as the game lays it.
+ * info (or NULL): win w h, safe x y w h, status bar x y, the box in points x0 y0 x1 y1 (the self-check's log line) */
+int display_fit_menu_box(float mw, float mh, float out[4], float info[12]);
+int display_fit_presented(float out[4]);
+/* (hot-flap) a game menu session open: the picture whole under the strip, the interface's box above it (one box) */
+void display_fit_set_session(int on);

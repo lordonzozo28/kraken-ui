@@ -1,0 +1,2 @@
+{ "name": "matte", "note": "Matte black pad. native = colours for the controls the app draws as shapes.",
+  "native": { "glass_top": [0.19, 0.19, 0.20], "glass_bot": [0.11, 0.11, 0.12], "rim": [0.30, 0.30, 0.32], "press_rim": [0.92, 0.92, 0.94] } }

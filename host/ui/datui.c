@@ -590,6 +590,12 @@ static const UiGlyph GLYPHS[] = {
 	{ '?', 56, 26, 9, 11, 26 },
 };
 
+const UiGlyph *ui_menu_glyphs(int *n)
+{
+	*n = (int)(sizeof GLYPHS / sizeof *GLYPHS);
+	return GLYPHS;
+}
+
 const UiGlyph *ui_menu_glyph(char c)
 {
 	for (size_t i = 0; i < sizeof GLYPHS / sizeof *GLYPHS; ++i)

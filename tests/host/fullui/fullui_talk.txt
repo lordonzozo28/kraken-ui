@@ -1,0 +1,17 @@
+# Full UI's talk window (tests/fullui_test.sh): an NPC's line twice (as the game gave it), a party line, codes
+frames 1
+load fulluitest
+frames 2
+command //talk
+command /fullui on
+frames 1
+text_in 150 Remiotte : Those Norvallen few fought unflinchingly to the very brink of obliteration... Their leader, Marquis Leonoyne, was
+text_in 150 Remiotte : Those Norvallen few fought unflinchingly to the very brink of obliteration... Their leader, Marquis Leonoyne, was
+command //talk
+text_in 4 Someone : a party line
+command //talk
+text_in 152 Guard : Take the ï'Key Itemï( to the gate.1
+command //talk
+command /fullui off
+frames 1
+unload fulluitest

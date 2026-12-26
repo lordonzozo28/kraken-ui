@@ -2651,6 +2651,19 @@ int signin_run(const SigninSetup *setup, SigninResult *out)
 #ifdef FFXI_MOBILE
 		typing_area(u, win);
 #endif
+#ifdef __ANDROID__
+		{
+			/* a second screen's number pad (GameActivity) while the one-time code has the focus */
+			extern int android_signin_keypad(int on);
+			Widget *f = field(u);
+			/* shown there: the system keyboard stays away (it would cover the pad) */
+			if (android_signin_keypad(!u->closing && f &&
+						  f->id == ID_OTP &&
+						  u->screen == SCREEN_SIGNIN) &&
+			    SDL_TextInputActive(win))
+				SDL_StopTextInput(win);
+		}
+#endif
 
 		/* Fill the saved password into an empty field. */
 		if (SDL_GetAtomicInt(&g_keyread.state) == 2) {

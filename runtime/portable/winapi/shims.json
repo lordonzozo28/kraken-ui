@@ -21,6 +21,8 @@
      "note": "DirectX 8.1's NAT helper. FFXiMain only checks that it loads (0x100160b0), as its DirectX 8.1 test, and quits without it."},
     {"dll": "xinputdll.dll", "guest": true,
      "note": "The game folder's XInput wrapper. Its exports are dinput.c's XInput shims."},
+    {"dll": "iphlpapi.dll", "guest": true,
+     "note": "PlayOnline's core: its network check (the interfaces' addresses) and traffic counters."},
     {"dll": "d3dx8.dll", "host": true},
     {"dll": "d3dx9.dll", "host": true},
     {"dll": "msvcrt.dll", "host": true},

@@ -1,0 +1,5 @@
+frames 1
+load resdump ashita
+frames 2
+command /resdump
+frames 1

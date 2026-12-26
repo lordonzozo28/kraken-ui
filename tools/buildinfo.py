@@ -93,6 +93,7 @@ def current(required=True):
         'frame_net_clock': b.get('frame_net_clock'),
         'crt': b['crt'],
         'modern': b.get('modern', {}),
+        'fullui': b.get('fullui', {}),
         'modern_keys': sorted({k for other in known().values() for k in other.get('modern', {})}),
         'features': features(chosen['build']),
     }
