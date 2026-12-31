@@ -310,6 +310,13 @@
         "needed_for": "every tool (3.14: tarfile reads zstd; 3.10 or later works with the zstd command)"
       },
       {
+        "name": "python3-venv",
+        "version": "3.14.3-0ubuntu2",
+        "group": "wii",
+        "required": false,
+        "needed_for": "tools/lint.py --setup"
+      },
+      {
         "name": "git",
         "version": "1:2.53.0-1ubuntu1.1",
         "group": "wii",

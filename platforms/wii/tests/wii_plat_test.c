@@ -21,6 +21,8 @@
 #include "app_wii.h"
 #include "guest.h"
 #include "gwin.h"
+#include <ogc/system.h>
+
 #include "heap_watch.h"
 #include "mmu_wii.h"
 #include "plat.h"
@@ -308,13 +310,25 @@ static void test_code(void)
 	xi_logf("code region: %u KB at %p", bytes / 1024,
 		(const void *)__start_xicode);
 	check((uintptr_t)__start_xicode == XI_MMU_CODE,
-	      "the code region is linked at 0x20000000");
-	/* 8 frames for 33 pages, so the calls below keep reclaiming them. */
-	int ok = xi_mmu_code_init(XI_WII_DIR "/plat_test_code.bin", bytes,
-				  8 * XI_MMU_PAGE);
-	check(ok, "xi_mmu_code_init with plat_test_code.bin");
-	if (!ok)
+	      "the code region is linked at XI_MMU_CODE");
+	/*
+	 * Fewer frames than pages, so the calls below keep reclaiming them: 8
+	 * from the file, 16 from the swap file (FFXI_WII_CODEPOOL_KB=4).
+	 */
+	if (xi_code_blob) {
+		struct XiMmuStats c;
+
+		xi_mmu_stats(&c);
+		xi_logf("code: mode %u, %u frames", (unsigned int)c.code_mode,
+			(unsigned int)c.code_frames);
+		check(c.code_mode == XI_MMU_CODE_SWAP,
+		      "the program's paged code is in the swap file");
+		check(c.code_frames == 16u, "16 frames are left for it");
+	} else if (!xi_mmu_code_init(XI_WII_DIR "/plat_test_code.bin", bytes,
+				     8 * XI_MMU_PAGE)) {
+		check(0, "xi_mmu_code_init with plat_test_code.bin");
 		return;
+	}
 	uint32_t bad = 0;
 
 	for (int round = 0; round < 3; ++round)
@@ -464,6 +478,30 @@ static void test_reap(void)
 }
 
 /* --- files --- */
+/*
+ * A text no buffer can be had for: SYS_Report cuts it, and the block after its
+ * first buffer keeps its newline bytes.
+ */
+static void test_report(void)
+{
+	char *hole = malloc(256);
+	char *next = malloc(2720);
+	uint32_t bad = 0;
+
+	if (!hole || !next) {
+		check(0, "report: memory for the test");
+		return;
+	}
+	memset(next, '\n', 2720);
+	free(hole);
+	SYS_Report("%*s\n", 100000000, "x");
+	for (uint32_t i = 0; i < 2720u; ++i)
+		bad += next[i] != '\n';
+	check(!bad,
+	      "report: a text too long for the heap leaves other blocks alone");
+	free(next);
+}
+
 static void test_files(void)
 {
 	const char *dir = XI_WII_DIR "/plat-test.d";
@@ -570,9 +608,15 @@ void rt_log(const char *fmt, ...)
 int main(int argc, char **argv)
 {
 	xi_wii_start(argc, argv, "plat-test");
+	/* the pager's switches, as the game takes them */
+	for (int i = 0; i < xi_wii_argc(); ++i)
+		if (!strncmp(xi_wii_argv()[i], "FFXI_", 5))
+			putenv(xi_wii_argv()[i]);
 	/* A small pool so the memory checks page: frames=<MB>, default 16. */
 	setenv("FFXI_WII_FRAMES_MB",
 	       xi_wii_arg("frames") ? xi_wii_arg("frames") : "16", 1);
+	/* plat_test_stow: the fewest frames for its paged code */
+	setenv("FFXI_WII_CODEPOOL_KB", "4", 1);
 	if (xi_wii_arg("swap"))
 		setenv("FFXI_WII_SWAP", xi_wii_arg("swap"), 1);
 	/*
@@ -600,6 +644,7 @@ int main(int argc, char **argv)
 	test_files();
 	test_wait();
 	test_reap();
+	test_report();
 	test_memory();
 	test_code();
 	if (xi_mmu_ready() &&

@@ -51,6 +51,8 @@
  *     item(c, slot, field [, sub])  set_item(...)
  *     treasure(i, field [, sub])  container_count(c)  container_max(c)
  *     equipment(slot) -> slot, index
+ *   the player's other games (svc/peers.h)
+ *     peers() -> {{name = , zone = , x = , hpp = , buffs = {ids}, ...}}
  *   misc
  *     autofollow(field)  set_autofollow(field, value)
  *     castbar(field)  set_castbar(field, value)
@@ -66,6 +68,7 @@
 
 #include "../frame.h"
 #include "../svc/game.h"
+#include "../svc/peers.h"
 #include "../svc/xi.h"
 #include "host.h"
 
@@ -513,6 +516,71 @@ static int l_direct_login(lua_State *L)
 	return 1;
 }
 
+static void set_num(lua_State *L, const char *key, double v)
+{
+	lua_pushnumber(L, v);
+	lua_setfield(L, -2, key);
+}
+
+static void set_str(lua_State *L, const char *key, const char *s)
+{
+	lua_pushstring(L, s);
+	lua_setfield(L, -2, key);
+}
+
+static void push_peer(lua_State *L, const struct peer *p)
+{
+	static const char *const WHERE[] = { "out", "zoning", "in" };
+	int i;
+
+	lua_createtable(L, 0, 28);
+	set_str(L, "where", WHERE[p->where]);
+	set_str(L, "name", p->name);
+	set_num(L, "id", p->id);
+	set_num(L, "index", p->index);
+	set_num(L, "zone", p->zone);
+	set_num(L, "x", p->x);
+	set_num(L, "y", p->y);
+	set_num(L, "z", p->z);
+	set_num(L, "heading", p->heading);
+	set_num(L, "hp", p->hp);
+	set_num(L, "max_hp", p->hp_max);
+	set_num(L, "mp", p->mp);
+	set_num(L, "max_mp", p->mp_max);
+	set_num(L, "tp", p->tp);
+	set_num(L, "hpp", p->hpp);
+	set_num(L, "mpp", p->mpp);
+	set_num(L, "main_job_id", p->job);
+	set_num(L, "main_job_level", p->job_level);
+	set_num(L, "sub_job_id", p->sub);
+	set_num(L, "sub_job_level", p->sub_level);
+	set_num(L, "master_level", p->master_level);
+	set_num(L, "status", p->status);
+	set_num(L, "target_id", p->target_id);
+	set_num(L, "target_index", p->target_index);
+	set_num(L, "target_hpp", p->target_hpp);
+	set_str(L, "target_name", p->target_name);
+	lua_createtable(L, p->nbuffs, 0);
+	for (i = 0; i < p->nbuffs; ++i) {
+		lua_pushinteger(L, p->buffs[i]);
+		lua_rawseti(L, -2, i + 1);
+	}
+	lua_setfield(L, -2, "buffs");
+}
+
+/* peers(): the characters in the player's other games (svc/peers.h) */
+static int l_peers(lua_State *L)
+{
+	int i;
+
+	lua_createtable(L, peers_count(), 0);
+	for (i = 0; i < peers_count(); ++i) {
+		push_peer(L, peers_at(i));
+		lua_rawseti(L, -2, i + 1);
+	}
+	return 1;
+}
+
 static int l_key_item(lua_State *L)
 {
 	return push_bool_or_nil(L, xi_game_key_item(index_arg(L, 1)));
@@ -710,6 +778,7 @@ int xi_game_open(lua_State *L)
 		{ "master_level", l_master_level },
 		{ "master_flags", l_master_flags },
 		{ "login_status", l_login_status },
+		{ "peers", l_peers },
 		{ "direct_login", l_direct_login },
 		{ "key_item", l_key_item },
 		{ "key_item_seen", l_key_item_seen },

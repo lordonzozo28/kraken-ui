@@ -7,7 +7,8 @@
 #   checked against D3DX;
 # - a damaged payload, a batch cut short, another build's pack, and a pack an
 #   earlier encoder wrote each fall back to D3DX and are written again;
-# - FFXI_TEXCACHE_MB bounds the pack.
+# - FFXI_TEXCACHE_MB bounds the pack;
+# - a second game takes a pack of its own and leaves the first one's alone.
 # Needs a build with the d3dx_load_surface wrap (2026-11-02).
 #
 #   tests/addons/texcache_test.sh --game <FFXI folder> [--update]
@@ -25,6 +26,8 @@ out="$tmp/out.txt"
 for s in 0 1 2 3 4 5 6 7; do echo "d3dx_load dxt3 256 256 256 256 10$s"; done > "$tmp/a.txt"
 for s in 0 1 2 3 4 5 6 7; do echo "d3dx_load dxt3 256 256 256 256 20$s"; done > "$tmp/b.txt"
 
+size() { wc -c < "$pack" | tr -d " "; }
+
 # run <title> <script> [VAR=value...]: one harness run, its loads and the cache's lines, then the pack's size
 run() {
     echo "--- $1" >> "$out"
@@ -36,11 +39,10 @@ run() {
             --addon-harness "$script" > "$tmp/raw.txt" 2>&1
     ) || true
     tr -d '\r' < "$tmp/raw.txt" | grep -E '^\[harness\] d3dx_load|\[texcache\]|error' |
-        sed -e 's#^.*\[texcache\] [^ ]*texcache\.pack#[texcache] texcache.pack#' -e 's#^.*\[texcache\]#[texcache]#' \
+        sed -e 's#^.*\[texcache\] [^ ]*texcache\(\.[0-9]\)*\.pack#[texcache] texcache\1.pack#' -e 's#^.*\[texcache\]#[texcache]#' \
             -e 's/^\[texcache\] at [0-9.]* s: /[texcache] /' -e 's/; [0-9.]* ms$//' >> "$out" || true
-    if [ -f "$pack" ]; then echo "[pack] $(wc -c < "$pack") bytes" >> "$out"; else echo "[pack] none" >> "$out"; fi
+    if [ -f "$pack" ]; then echo "[pack] $(size) bytes" >> "$out"; else echo "[pack] none" >> "$out"; fi
 }
-size() { wc -c < "$pack"; }
 
 run "without the pack" "$here/texcache_test.txt" FFXI_TEXCACHE=0
 run "an empty pack: every load a miss but the repeat" "$here/texcache_test.txt"
@@ -69,5 +71,23 @@ rm -f "$pack"
 run "bounded at 1 MB: half a megabyte" "$tmp/a.txt" FFXI_TEXCACHE_MB=1
 run "another half megabyte would pass it: started over" "$tmp/b.txt" FFXI_TEXCACHE_MB=1
 run "the first loads are gone" "$tmp/a.txt" FFXI_TEXCACHE_MB=1
+
+# the first game holds its pack for as long as it runs
+rm -f "$pack"
+run "one game alone" "$here/texcache_test.txt"
+{ cat "$here/texcache_test.txt"; echo "run 20"; } > "$tmp/hold.txt"
+FFXI_ADDONS_LUA="$root/host/addons/lua" "$host64_exe" --user-dir "$tmp/data/USER" --game "$game" \
+    --data-dir "$tmp/data" --addon-harness "$tmp/hold.txt" > "$tmp/first.txt" 2>&1 &
+first=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    grep -q 'd3dx_load rgb565' "$tmp/first.txt" && break
+    sleep 1
+done
+run "a second game, while the first runs: a pack of its own" "$here/texcache_test.txt"
+kill -0 "$first" 2> /dev/null || echo "the first game ended too soon" >> "$out"
+run "a third start: the second pack, free again" "$here/texcache_test.txt"
+kill -9 "$first" 2> /dev/null || true
+wait "$first" 2> /dev/null || true
+run "the first game killed: its pack is free, and whole" "$here/texcache_test.txt"
 
 compare texcache_test "$out"

@@ -33,6 +33,7 @@ struct xi_event {
 	int x, y, delta, msg; /* mouse: window message, game pixels, wheel */
 	uint32_t key, flags, vk;
 	int down; /* keys: DIK code, flags, virtual key */
+	int bound; /* keys: blocked only because a bind took it */
 	int handled; /* any client returned true */
 };
 

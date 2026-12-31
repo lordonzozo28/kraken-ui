@@ -55,6 +55,7 @@
 #include "gfx.h"
 #include "guest.h"
 #include "gxzone.h"
+#include "page_fetch.h"
 #include "gxzone_core.h"
 #include "runtime.h"
 
@@ -256,12 +257,15 @@ static int words_same(const struct GxzEntry *e, uint32_t (*ref)[9],
 		      uint32_t from)
 {
 	uint32_t *w = (uint32_t *)malloc((size_t)e->n * 36);
+	float *pos = malloc((size_t)e->n * 12);
+	int same = pos && !gxz_positions(e, pos, e->n - 1) &&
+		   gxz_positions(e, pos, e->n);
 
 	gxz_words(e, w);
-	int same = 1;
-
 	for (uint32_t v = 0; v < e->n && same; ++v)
-		same = !memcmp(w + 9 * v, ref[from + v], 36);
+		same = !memcmp(w + 9 * v, ref[from + v], 36) &&
+		       !memcmp(pos + 3 * v, ref[from + v], 12);
+	free(pos);
 	free(w);
 	return same;
 }
@@ -621,6 +625,101 @@ void d3d8_zone_native_hook(const struct GfxNative *(*fn)(const void *owner))
 void d3d8_zone_native_lean_hook(const struct GfxNative *(*fn)(const void *))
 {
 	(void)fn;
+}
+
+/* Walls whose vertices are swapped out (platforms/wii/page_fetch.h). */
+static struct XiFetch g_fetch_q;
+static uint8_t g_page_in[MEM / XI_FETCH_PAGE];
+static uint32_t g_fetch_ms;
+
+static int page_resident(uint32_t ea)
+{
+	return g_page_in[ea / XI_FETCH_PAGE];
+}
+
+static int page_read(uint32_t ea)
+{
+	const int out = !g_page_in[ea / XI_FETCH_PAGE];
+
+	g_page_in[ea / XI_FETCH_PAGE] = 1;
+	return out;
+}
+
+static int fetch_ask(uint32_t ea, uint32_t size, uint32_t frame)
+{
+	return xi_fetch_wait(&g_fetch_q, ea, size, frame, g_fetch_ms,
+			     page_resident);
+}
+
+static void test_fetch(void)
+{
+	struct XiFetch *q = &g_fetch_q;
+	uint32_t pages = 0, steps = 0, asked = 0;
+
+	memset(q, 0, sizeof(*q));
+	memset(g_page_in, 0, sizeof(g_page_in));
+	check(!fetch_ask(0x3ff0, 0x20, 1) && q->head == 0,
+	      "fetch: two pages a frame are the asker's own to read");
+	check(fetch_ask(0x3ff0, 0x20, 1) && fetch_ask(0x3ff0, 0x20, 1) &&
+		      q->head == 1,
+	      "fetch: the next wait, and are asked for once");
+	check(fetch_ask(0x8000, 0x3000, 2) && q->head == 2,
+	      "fetch: a wall of three pages waits in any frame");
+	while (xi_fetch_step(q, g_fetch_ms, page_read, &pages))
+		steps++;
+	check(steps == 2 && pages == 5 && !fetch_ask(0x8000, 0x3000, 3) &&
+		      !fetch_ask(0x3ff0, 0x20, 3),
+	      "fetch: read back, neither waits");
+	for (uint32_t i = 0; i < XI_FETCH_ASKS + 9; i++)
+		asked += fetch_ask(0x10000 + i * 0x3000, 0x3000, 4);
+	check(asked == XI_FETCH_ASKS + 9 && q->full == 9,
+	      "fetch: past a full queue walls wait, and ask again later");
+	g_fetch_ms += XI_FETCH_LATE_MS + 1;
+	check(!fetch_ask(0x10000, 0x3000, 5),
+	      "fetch: a reader that is stuck is not waited for");
+	while (xi_fetch_step(q, g_fetch_ms, page_read, &pages))
+		;
+	check(fetch_ask(0x300000, 0x3000, 6),
+	      "fetch: after a pause the reader has its time again");
+}
+
+/* gxzone's side: a draw with no entry, then an entry with no list */
+static void test_waits(void)
+{
+	const struct GfxNative *x;
+
+	memset(&g_fetch_q, 0, sizeof(g_fetch_q));
+	memset(g_page_in, 0, sizeof(g_page_in));
+	setenv("FFXI_GX_ZONE", "1", 1);
+	gxzone_setup();
+	unsetenv("FFXI_GX_ZONE");
+	gxzone_fetch_hook(fetch_ask);
+	gxzone_frame();
+	gxzone_may_wait(1);
+	x = g_zone(VB_BIG, MEM_BIG, BIG * 36, 0, 4, BIG / 3);
+	check(!x && gxzone_waits(),
+	      "waits: no entry is built from vertices that are out");
+	gxzone_may_wait(0);
+	check(!gxzone_waits(), "waits: said once");
+	memset(g_page_in, 1, sizeof(g_page_in));
+	gxzone_frame();
+	gxzone_may_wait(1);
+	x = g_zone(VB_BIG, MEM_BIG, BIG * 36, 0, 4, BIG / 3);
+	check(x && !gxzone_waits() && !gxzone_list_waits(x->owner),
+	      "waits: built once they are back");
+	gxzone_may_wait(0);
+	memset(g_page_in, 0, sizeof(g_page_in));
+	check(x && !gxzone_list_waits(x->owner),
+	      "waits: an entry built this frame is drawn");
+	gxzone_frame();
+	check(x && gxzone_list_waits(x->owner),
+	      "waits: one with no list, its vertices out again, is not");
+	if (x)
+		gxzone_drawn_outside(x->owner);
+	check(x && !gxzone_list_waits(x->owner),
+	      "waits: one drawn from a list kept elsewhere is");
+	gxzone_fetch_hook(NULL);
+	g_watch(VB_BIG, 1);
 }
 
 static void test_glue(void)
@@ -1391,6 +1490,8 @@ int main(void)
 	test_core();
 	write_zone();
 	test_glue();
+	test_fetch();
+	test_waits();
 	test_picture();
 	test_tag();
 	printf("gxzone-test: %d checks, %d failed\n", g_checks, g_fails);

@@ -24,6 +24,7 @@
 #include "k32.h"
 #include "kobj.h"
 #include "../plat.h"
+#include "../savefile.h"
 #include "thunk.h"
 
 #define ERROR_SUCCESS 0u
@@ -55,7 +56,7 @@ static RegKey g_roots[4]; /* HKCR, HKCU, HKLM, HKU = 0x80000000 + index */
 static const char *const ROOT_NAMES[4] = { "HKEY_CLASSES_ROOT",
 					   "HKEY_CURRENT_USER",
 					   "HKEY_LOCAL_MACHINE", "HKEY_USERS" };
-static char g_overlay[1024];
+static struct savefile g_overlay;
 
 static int ieq(const char *a, const char *b, size_t n)
 {
@@ -282,61 +283,64 @@ static void load(const char *path)
 	free(text);
 }
 
-static void save_key(FILE *f, RegKey *k, const char *path)
+static void save_key(struct savetext *t, RegKey *k, const char *path)
 {
 	if (k->values) {
-		fprintf(f, "\n[%s]\n", path);
+		savetext_add(t, "\n[%s]\n", path);
 		for (RegValue *v = k->values; v; v = v->next) {
 			if (v->name[0])
-				fprintf(f, "\"%s\"=", v->name);
+				savetext_add(t, "\"%s\"=", v->name);
 			else
-				fprintf(f, "@=");
+				savetext_add(t, "@=");
 			if (v->type == REG_DWORD && v->size == 4) {
 				uint32_t d;
 				memcpy(&d, v->data, 4);
 #if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)
 				d = __builtin_bswap32(d);
 #endif
-				fprintf(f, "dword:%08x\n", d);
+				savetext_add(t, "dword:%08x\n", d);
 			} else if (v->type == REG_SZ && v->size &&
 				   !memchr(v->data, '"', v->size) &&
 				   !memchr(v->data, '\\', v->size))
-				fprintf(f, "\"%.*s\"\n", (int)(v->size - 1),
-					(const char *)v->data);
+				savetext_add(t, "\"%.*s\"\n",
+					     (int)(v->size - 1),
+					     (const char *)v->data);
 			else {
-				fprintf(f,
-					v->type == REG_BINARY ? "hex:" :
-								"hex(%x):",
-					v->type);
+				savetext_add(t,
+					     v->type == REG_BINARY ? "hex:" :
+								     "hex(%x):",
+					     v->type);
 				for (uint32_t i = 0; i < v->size; ++i)
-					fprintf(f, i ? ",%02x" : "%02x",
-						v->data[i]);
-				fprintf(f, "\n");
+					savetext_add(t, i ? ",%02x" : "%02x",
+						     v->data[i]);
+				savetext_add(t, "\n");
 			}
 		}
 	}
 	for (RegKey *c = k->children; c; c = c->next) {
 		char sub[2048];
-		snprintf(sub, sizeof sub, "%s\\%s", path, c->name);
-		save_key(f, c, sub);
+
+		snprintf(sub, sizeof(sub), "%s\\%s", path, c->name);
+		save_key(t, c, sub);
 	}
 }
 
-/* The whole tree goes to the overlay: simple, and small (the game's keys are a few KB). */
+/* The whole tree: simple, and small (the game's keys are a few KB). */
+static void write_tree(struct savetext *t)
+{
+	savetext_add(t, "REGEDIT4\n");
+	for (int r = 0; r < 4; ++r)
+		save_key(t, &g_roots[r], ROOT_NAMES[r]);
+}
+
 static void save(void)
 {
-	if (!g_overlay[0])
+	struct savetext t = { NULL, 0, 0 };
+
+	if (!g_overlay.path[0])
 		return;
-	char tmp[1100];
-	snprintf(tmp, sizeof tmp, "%s.tmp", g_overlay);
-	FILE *f = fopen(tmp, "w");
-	if (!f)
-		return;
-	fprintf(f, "REGEDIT4\n");
-	for (int r = 0; r < 4; ++r)
-		save_key(f, &g_roots[r], ROOT_NAMES[r]);
-	fclose(f);
-	plat_rename(tmp, g_overlay);
+	write_tree(&t);
+	savefile_save(&g_overlay, &t);
 }
 
 /* --- the guest API ------------------------------------------------------------------------------ */
@@ -615,8 +619,11 @@ void reg_init(const char *const *files, unsigned nfiles, const char *overlay)
 	for (unsigned i = 0; i < nfiles; ++i)
 		load(files[i]);
 	if (overlay) {
-		snprintf(g_overlay, sizeof g_overlay, "%s", overlay);
+		struct savetext t = { NULL, 0, 0 };
+
 		load(overlay);
+		write_tree(&t);
+		savefile_open(&g_overlay, overlay, &t);
 	}
 	thunk_register(REG);
 }

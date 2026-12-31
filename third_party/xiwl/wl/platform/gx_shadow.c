@@ -602,7 +602,7 @@ static inline bool map_holds(unsigned m, const uint32_t *key) {
 
 uint32_t wl_gx_shadow_map_bind(uint32_t logical, const uint32_t key[WL_GX_MAP_KEY_WORDS], bool *held) {
     unsigned here, m, best = WL_GX_SHADOW_TEXMAPS, l;
-    uint32_t pinned = 0, best_age = 0;
+    uint32_t best_age = 0;
 
     *held = false;
     if (logical < WL_GX_SHADOW_TEXMAPS) {
@@ -619,8 +619,13 @@ uint32_t wl_gx_shadow_map_bind(uint32_t logical, const uint32_t key[WL_GX_MAP_KE
         *held = true;
         return here;
     }
-    for (m = 0; m < WL_GX_SHADOW_TEXMAPS; m++) {
-        if (m != here && ((CACHE_MAPS | 1u << logical) & (1u << m)) != 0 && map_holds(m, key)) {
+    const uint32_t allowed = CACHE_MAPS | (1u << logical);
+    uint32_t search = allowed & s.keys_known & ~(1u << here);
+
+    while (search) {
+        m = (unsigned)__builtin_ctz(search);
+        search &= search - 1;
+        if (map_holds(m, key)) {
             // (another map holds it: read there, nothing loaded)
             best = m;
             s.map_hits++;
@@ -631,19 +636,21 @@ uint32_t wl_gx_shadow_map_bind(uint32_t logical, const uint32_t key[WL_GX_MAP_KE
     if (best == WL_GX_SHADOW_TEXMAPS) {
         // (the maps the other logical maps read are kept; of the others the one never given a texture or
         // forgotten, else the one bound longest ago, `here` first among equals)
-        pinned = ~(CACHE_MAPS | 1u << logical);
-        for (l = 0; l < WL_GX_SHADOW_TEXMAPS; l++) {
-            if (l != logical && (s.bound & (1u << l)) != 0) {
-                pinned |= 1u << (l ^ s.map_x[l]);
-            }
-        }
-        for (m = 0; m < WL_GX_SHADOW_TEXMAPS; m++) {
-            // (binds since its last; one holding nothing the oldest)
-            uint32_t age = (s.keys_known & (1u << m)) == 0 ? UINT32_MAX : s.stamp - s.map_stamp[m];
+        uint32_t others = s.bound & ~(1u << logical);
+        uint32_t available = allowed;
 
-            if ((pinned & (1u << m)) != 0) {
-                continue;
-            }
+        while (others) {
+            l = (unsigned)__builtin_ctz(others);
+            others &= others - 1;
+            available &= ~(1u << (l ^ s.map_x[l]));
+        }
+        /* Visit maps in order to preserve the tie break on equal ages. */
+        while (available) {
+            uint32_t age;
+
+            m = (unsigned)__builtin_ctz(available);
+            available &= available - 1;
+            age = (s.keys_known & (1u << m)) ? s.stamp - s.map_stamp[m] : UINT32_MAX;
             if (best == WL_GX_SHADOW_TEXMAPS || age > best_age || (age == best_age && m == here)) {
                 best = m;
                 best_age = age;
@@ -912,9 +919,11 @@ uint32_t wl_gx_shadow_layout_vertex_bytes(const WlGxDirectLayout *layout) {
     uint32_t words[16] = {0}, bytes = 0, projected = bits(layout->texcoords_projected), n;
 
     words[WL_GX_DIRECT_ARRAY_POSITION] = 3;
-    words[WL_GX_DIRECT_ARRAY_NORMAL] = layout->lit && projected == 0 ? 3u : 0u;
+    const bool normal = layout->lit || layout->texcoords_normal_plain;
+
+    words[WL_GX_DIRECT_ARRAY_NORMAL] = normal && projected == 0 ? 3u : 0u;
     // (a lit layout's normal with projected coordinates: the first of the normal, binormal and tangent)
-    projected += layout->lit && projected != 0 ? 1u : 0u;
+    projected += normal && projected != 0 ? 1u : 0u;
     words[WL_GX_DIRECT_ARRAY_COLOR0] = layout->colors >= 1 && !(layout->colors_register & 1u) ? 1u : 0u;
     words[WL_GX_DIRECT_ARRAY_COLOR0 + 1] = layout->colors >= 2 && !(layout->colors_register & 2u) ? 1u : 0u;
     for (n = 0; n < 8; n++) {

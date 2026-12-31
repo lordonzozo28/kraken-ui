@@ -49,6 +49,8 @@
 #define KEYS_WALK 0x18 /* walking and the camera */
 #define KEYS_ANY 0xffffu /* the level with no menu open */
 
+#define SIZE_MIN 0.3f
+#define SIZE 0.7f /* the box, as a part of the interface */
 #define CURSOR_INSET 0.05f /* past it, the map scrolls */
 #define SHOWN_NS 250000000ull
 #define FINISH_RATE 0.3f
@@ -591,7 +593,7 @@ static int can_close(void)
 
 static void set_place(float x, float y, float size)
 {
-	g_mb.size = clampf(size, 0.3f, 1.0f);
+	g_mb.size = clampf(size, SIZE_MIN, 1.0f);
 	g_mb.x = clampf(x, 0, 1);
 	g_mb.y = clampf(y, 0, 1);
 	g_mb.limits_obj = 0; /* worked out again at the next draw */
@@ -604,37 +606,45 @@ static void save_place(void)
 	config_set_float("mapbox", "size", g_mb.size);
 }
 
-static void set_on(float v)
+static void set_on(int on)
 {
-	g_mb.on = v != 0.0f;
+	g_mb.on = on;
 	g_mb.limits_obj = 0;
 }
 
-static const struct config_row MAP_ROW = {
-	"Display",
-	"Map",
-	"Map",
-	"mapbox",
-	"on",
-	2,
-	{ "Full Screen", "Box" },
-	{ 0, 1 },
-	0,
-	"Box: the map over the world. Shift+drag moves, Shift+wheel sizes it.",
-	set_on
+static void set_size(float v)
+{
+	set_place(g_mb.x, g_mb.y, v);
+}
+
+static void turned_off(void)
+{
+	set_on(0);
+}
+
+static const struct config_row SIZE_ROW = {
+	.label = "Size",
+	.section = "mapbox",
+	.key = "size",
+	.lo = SIZE_MIN,
+	.hi = 1,
+	.dflt = SIZE,
+	.help = "Shift+wheel over the map sizes it too. Shift+drag moves it.",
+	.changed = set_size,
 };
 
 int mod_mapbox(void)
 {
-	set_on(config_get_float("mapbox", "on", 0));
+	undo_call(turned_off);
+	set_on(1);
 	set_place(config_get_float("mapbox", "x", 0.5f),
 		  config_get_float("mapbox", "y", 0.5f),
-		  config_get_float("mapbox", "size", 0.7f));
+		  config_get_float("mapbox", "size", SIZE));
 	RT_WRAP(map_image, RT_ORDER_NORMAL, wrap_image);
 	RT_WRAP(map_limits, RT_ORDER_NORMAL, wrap_limits);
 	RT_WRAP(map_close, RT_ORDER_NORMAL, wrap_close);
 	RT_WRAP(analog_key, RT_ORDER_NORMAL, wrap_analog_key);
 	panel_close_key("M", can_close);
-	config_row_add(&MAP_ROW);
+	config_row_add(&SIZE_ROW);
 	return 0;
 }

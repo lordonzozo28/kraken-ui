@@ -1,0 +1,7 @@
+{
+  "name": "multibox",
+  "title": "Multi-box",
+  "description": "Your characters in other games: follow, party up and see them.",
+  "version": "1.1",
+  "platforms": ["*"]
+}

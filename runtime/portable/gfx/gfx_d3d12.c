@@ -52,6 +52,7 @@
 
 #include "../cachedir.h"
 #include "../gfx.h"
+#include "../recfile.h"
 /*
  * AMD's FSR SDK (upscale 2): its C API, with the DLLs loaded at run time
  * (fsr_sdk_load).
@@ -118,6 +119,7 @@ enum {
 	ROOT_SAMPLERS,
 	ROOT_CMP, /* samplers as comparison samplers (space1): shadow maps */
 	ROOT_SHADOW, /* CBV b2: camera clip space to sun map (shadow key) */
+	ROOT_WATER, /* CBV b3: WaterU (water key) */
 	ROOT_COUNT,
 };
 
@@ -2074,22 +2076,20 @@ static ID3D12PipelineState *build_pipeline(const PipeKey *k, const uint32_t *vs,
  */
 static void record_job(const PipeJob *j)
 {
+#ifdef XI_DUMP_TOOLS
+	const char *ro = getenv("FFXI_PIPE_CACHE_READONLY");
+
+	/* several copies of the game at once (zonedump3ds.py): one writes */
+	if (ro && ro[0] && ro[0] != '0')
+		return;
+#endif
+	const struct pipe_rec r = { &j->k, sizeof(j->k), j->vs,
+				    j->ps, j->nvs,	 j->nps };
+
 	if (!g_pipe_cache[0])
 		return;
-	uint32_t hdr[2] = { PIPE_MAGIC, (uint32_t)sizeof(PipeKey) };
 	EnterCriticalSection(&g_pipe_file_lock);
-	FILE *f = fopen(g_pipe_cache, "ab");
-	if (f) {
-		fwrite(hdr, 4, 2, f);
-		fwrite(&j->k, sizeof j->k, 1, f);
-		fwrite(&j->nvs, 4, 1, f);
-		if (j->nvs)
-			fwrite(j->vs, 4, j->nvs, f);
-		fwrite(&j->nps, 4, 1, f);
-		if (j->nps)
-			fwrite(j->ps, 4, j->nps, f);
-		fclose(f);
-	}
+	pipe_rec_append(g_pipe_cache, PIPE_MAGIC, &r);
 	LeaveCriticalSection(&g_pipe_file_lock);
 }
 
@@ -2137,35 +2137,27 @@ static void queue_job(const PipeKey *k, const uint32_t *vs, uint32_t nvs,
 static void prewarm_pipelines(void)
 {
 	char path[900];
-	if (!cache_dir(path, sizeof path))
+	struct pipe_rec r;
+	size_t size, at = 0;
+	uint32_t n = 0;
+
+	if (!cache_dir(path, sizeof(path)))
 		return;
-	snprintf(g_pipe_cache, sizeof g_pipe_cache, "%s\\pipelines.d3d12.v1",
+	snprintf(g_pipe_cache, sizeof(g_pipe_cache), "%s\\pipelines.d3d12.v1",
 		 path);
-	FILE *f = fopen(g_pipe_cache, "rb");
-	if (!f)
-		return;
-	uint32_t n = 0, hdr[2];
-	while (fread(hdr, 4, 2, f) == 2 && hdr[0] == PIPE_MAGIC &&
-	       hdr[1] == sizeof(PipeKey)) {
+	uint8_t *recs = recfile_load(g_pipe_cache, pipe_rec_size, &size);
+
+	while (pipe_rec_next(recs, size, &at, PIPE_MAGIC, sizeof(PipeKey),
+			     &r)) {
 		PipeKey k;
-		uint32_t nvs = 0, nps = 0, *vs = NULL, *ps = NULL;
-		int ok = fread(&k, sizeof k, 1, f) == 1 &&
-			 fread(&nvs, 4, 1, f) == 1 && nvs <= 65536;
-		if (ok && nvs)
-			vs = (uint32_t *)malloc(4u * nvs),
-			ok = fread(vs, 4, nvs, f) == nvs;
-		ok = ok && fread(&nps, 4, 1, f) == 1 && nps <= 65536;
-		if (ok && nps)
-			ps = (uint32_t *)malloc(4u * nps),
-			ok = fread(ps, 4, nps, f) == nps;
-		if (ok)
-			queue_job(&k, vs, nvs, ps, nps, 0), n++;
-		free(vs);
-		free(ps);
-		if (!ok)
-			break;
+
+		memcpy(&k, r.key, sizeof(k));
+		queue_job(&k, r.vs, r.nvs, r.ps, r.nps, 0);
+		n++;
 	}
-	fclose(f);
+	free(recs);
+	if (!n)
+		return;
 	fprintf(stderr,
 		"[recomp] gfx: building %u pipelines from %s in the background\n",
 		n, g_pipe_cache);
@@ -2208,11 +2200,13 @@ static ID3D12PipelineState *pipeline_for(const PipeKey *k,
 	return st && st != PIPE_FAILED ? (ID3D12PipelineState *)st : NULL;
 }
 
-static ID3D12PipelineState *pipeline(const GfxDraw *d, GfxTex *ds)
+/* *water: water_mode's. Set to 0 when the draw's water is still building. */
+static ID3D12PipelineState *pipeline(const GfxDraw *d, GfxTex *ds, int *water)
 {
 	PipeKey k;
 	memset(&k, 0, sizeof k);
 	k.lib.vs = d->vs, k.lib.fs = d->fs, k.pipe = d->pipe;
+	k.lib.vs.water = *water == 1, k.lib.fs.water = (uint8_t)*water;
 	k.color = (uint32_t)g_rt->dxfmt;
 	k.dsv = ds ? (uint32_t)ds->dxfmt : (uint32_t)DXGI_FORMAT_UNKNOWN;
 	if (ds) {
@@ -2252,6 +2246,13 @@ static ID3D12PipelineState *pipeline(const GfxDraw *d, GfxTex *ds)
 		 * make the object vanish while its pipeline builds.
 		 */
 		k.lib.vs.pixel = 0;
+		p = pipeline_for(&k, d->vs_tokens, d->ps_tokens);
+		if (p || !*water)
+			return p;
+	}
+	if (!p && *water) {
+		/* Drawn as the game did until its water is built. */
+		k.lib.vs.water = k.lib.fs.water = 0, *water = 0;
 		return pipeline_for(&k, d->vs_tokens, d->ps_tokens);
 	}
 	if (p)
@@ -3033,15 +3034,25 @@ void gfx_draw(const GfxDraw *d)
 }
 
 static int32_t fsr_srv(GfxTex *t, const uint32_t vp[6]);
+static int water_mode(const GfxDraw *d);
+static int water_capture(void);
+static D3D12_GPU_VIRTUAL_ADDRESS water_uniforms(void);
 
 static void draw_encode(const GfxDraw *d)
 {
+	int water = g_rt ? water_mode(d) : 0;
+	D3D12_GPU_VIRTUAL_ADDRESS wgpu = 0;
+
+	if (water && water_capture())
+		wgpu = water_uniforms();
+	if (!wgpu)
+		water = 0;
 	if (!bind_targets()) {
 		gfx_prof_skip(GFX_SKIP_NO_TARGET);
 		return;
 	}
 	GfxTex *ds = depth_attachment();
-	ID3D12PipelineState *p = pipeline(d, ds);
+	ID3D12PipelineState *p = pipeline(d, ds, &water);
 	if (!p) {
 		gfx_prof_skip(
 			GFX_SKIP_PIPELINE); /* still building (or failed) */
@@ -3122,6 +3133,9 @@ static void draw_encode(const GfxDraw *d)
 	    g_rt->state != D3D12_RESOURCE_STATE_RENDER_TARGET)
 		bind_targets();
 	set_pso(p);
+	if (water)
+		ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(
+			l, ROOT_WATER, wgpu);
 	set_topology(topology(d->prim));
 	set_viewport(d->vp);
 	set_scissor(d->scissor);
@@ -3661,6 +3675,21 @@ static struct {
 		st_cached, st_live, st_replayed, st_skipped, st_beyond;
 	/* far map width; player distance ahead of camera (-1: unknown) */
 	float st_across, st_focus;
+	/*
+	 * The water's uniforms (WATER_HLSL in gfx_hlsl.c) and the frame they
+	 * are from. The scene and depth it is drawn over, the target they were
+	 * copied from and the frame.
+	 */
+	struct WaterU {
+		float iv[16], view[16], zp[4], hand[4], size[4], sun[4],
+			suncol[4], sky[4], p[4], p2[4];
+		uint32_t tex[4]; /* heap slots: scene, depth, sampler */
+	} wu;
+	uint64_t wu_serial;
+	FxTex wcol;
+	GfxTex *wdep;
+	const GfxTex *w_from;
+	uint64_t w_serial;
 } g_fx;
 
 static ID3D12PipelineState *own_pipeline(ID3DBlob *v, ID3DBlob *f,
@@ -6347,6 +6376,111 @@ static void fsr_sdk_frame(void)
 	g_fsrj.bias = log2f((float)g_sdk.rw / (float)g_sdk.ow) - 1.0f;
 }
 
+/* --- water --- */
+/*
+ * As in gfx_metal.m. The game's water draws (GfxDraw.water) are drawn over a
+ * copy of what is behind them, taken once a frame at the first of them.
+ */
+static void water_scene(const GfxScene *s, const float *vinv, const FxU *u,
+			const GfxTex *color)
+{
+	struct WaterU *w = &g_fx.wu;
+
+	memcpy(w->iv, vinv, 64);
+	memcpy(w->view, s->view, 64);
+	memcpy(w->zp, u->zp, 16);
+	w->hand[0] = u->hand[0];
+	w->hand[1] = (float)fmod((double)gfx_now_ns() * 1e-9, 3600.0);
+	w->hand[2] = g_fxs.water_refract;
+	w->hand[3] = g_fxs.water_foam;
+	w->size[0] = (float)color->w;
+	w->size[1] = (float)color->h;
+	w->size[2] = 1.0f / w->size[0];
+	w->size[3] = 1.0f / w->size[1];
+	memcpy(w->sun, g_fx.sunw, 12);
+	w->sun[3] = u->sun[3];
+	memcpy(w->suncol, u->suncol, 12);
+	w->suncol[3] = g_fxs.water_spec;
+	memcpy(w->sky,
+	       g_fxs.fog > 0.0f && g_fx.fogc_set ? g_fx.fogc : s->fogcolor, 12);
+	w->sky[3] = g_fxs.water_reflect;
+	w->p[0] = g_fxs.water_clarity;
+	w->p[1] = fmaxf(g_fxs.water_soft, 1e-3f);
+	w->p[2] = g_fxs.water_ripple;
+	w->p[3] = g_fxs.water_scale;
+	/* World up: the view's up vector back in world space. */
+	for (int j = 0; j < 3; ++j)
+		w->p2[j] = g_fx.up[0] * vinv[j] + g_fx.up[1] * vinv[4 + j] +
+			   g_fx.up[2] * vinv[8 + j];
+	normalize3(w->p2);
+	w->p2[3] = fmaxf(g_fxs.water_foam_width, 1e-3f);
+	g_fx.wu_serial = g_serial;
+}
+
+/*
+ * How a draw is drawn as water (GfxFsKey.water). 0: as the game did. 1: over
+ * the scene behind, when it blends by alpha. Else only its edge is softened.
+ */
+static int water_mode(const GfxDraw *d)
+{
+	/*
+	 * The game draws water before the scene is done, which is where
+	 * water_scene runs. So a frame's water uses the frame before's.
+	 */
+	if (!d->water || g_fxs.fx == 0.0f || g_fxs.water <= 0.0f ||
+	    !g_fx.wu_serial || g_fx.wu_serial + 1 < g_serial || d->vs.rhw ||
+	    d->vs.prog || d->fs.prog || !d->pipe.blend || g_rt_face ||
+	    g_rt_level)
+		return 0;
+	if (d->pipe.src == 5 && d->pipe.dst == 6 &&
+	    d->pipe.op == 1) /* SRCALPHA, INVSRCALPHA, ADD */
+		return 1;
+	return d->pipe.src == 2 ? 3 : 2; /* ONE: the color fades as well */
+}
+
+/*
+ * Copies the target and its depth before the frame's first water draw into it.
+ * Returns 0 if it cannot.
+ */
+static int water_capture(void)
+{
+	GfxTex *depth = depth_attachment(), *copy = g_fx.wdep;
+
+	if (!depth || depth->w != g_rt->w || depth->h != g_rt->h ||
+	    (float)g_rt->w != g_fx.wu.size[0] ||
+	    (float)g_rt->h != g_fx.wu.size[1])
+		return 0;
+	if (g_fx.w_serial == g_serial && g_fx.w_from == g_rt)
+		return 1;
+	if (!copy || copy->w != depth->w || copy->h != depth->h ||
+	    copy->fmt != depth->fmt) {
+		gfx_tex_destroy(copy);
+		copy = g_fx.wdep = gfx_tex_create(GFX_TEX_2D, depth->fmt,
+						  depth->w, depth->h, 1,
+						  GFX_USE_DEPTH);
+	}
+	if (!copy || copy->srv < 0 ||
+	    !fx_tex(&g_fx.wcol, g_rt->dxfmt, g_rt->w, g_rt->h, 1))
+		return 0;
+	list();
+	fx_copy(g_rt, &g_fx.wcol);
+	tex_state(depth, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	tex_state(copy, D3D12_RESOURCE_STATE_COPY_DEST);
+	ID3D12GraphicsCommandList_CopyResource(g_list, copy->res, depth->res);
+	g_fx.wu.tex[0] = fx_in(&g_fx.wcol, 0);
+	g_fx.wu.tex[1] = fx_depth(copy);
+	g_fx.wu.tex[2] = g_present_samp;
+	g_targets_bound = 0;
+	g_fx.w_from = g_rt;
+	g_fx.w_serial = g_serial;
+	return 1;
+}
+
+static D3D12_GPU_VIRTUAL_ADDRESS water_uniforms(void)
+{
+	return ring_bytes(&g_fx.wu, sizeof(g_fx.wu));
+}
+
 static void scene_fx(GfxTex *color, const GfxScene *s)
 {
 	GfxTex *depth = color->depth_world ? color->depth_world :
@@ -6661,6 +6795,8 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 	int temporal = occlusion && g_fxs.temporal > 0.0f &&
 		       fx_tex(&g_fx.hist[0], FX_HALF, aw, ah, 1) &&
 		       fx_tex(&g_fx.hist[1], FX_HALF, aw, ah, 1);
+	if (g_fxs.water > 0.0f && have_v)
+		water_scene(s, vinv, &u, color);
 	/* Build the world for rays before the passes that trace them. */
 	int rt = 0;
 	if ((g_fxs.rt > 0.0f || (int)g_fxs.debug == 8) && have_v) {
@@ -7100,6 +7236,9 @@ static ID3D12RootSignature *make_root(void)
 	p[ROOT_SHADOW].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 	p[ROOT_SHADOW].Descriptor.ShaderRegister = 2;
 	p[ROOT_SHADOW].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+	p[ROOT_WATER].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	p[ROOT_WATER].Descriptor.ShaderRegister = 3;
+	p[ROOT_WATER].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 	/*
 	 * Stream output for the ray tracing capture, and direct heap reads
 	 * (ResourceDescriptorHeap) for its passes. Where the device lacks them,

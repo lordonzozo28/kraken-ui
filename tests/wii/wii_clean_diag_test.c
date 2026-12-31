@@ -22,7 +22,7 @@ static uint32_t g_page_of[128], g_frame_of[128], g_flags[128], ptes[128][2],
 	*g_slot_hash;
 static uint8_t frames[128][XI_MMU_PAGE], g_clean_stage[32 * XI_MMU_PAGE],
 	live[4];
-static uint32_t bits[1];
+static uint32_t bits[4 * SWAP_GROUP / 32];
 static struct SwapSlots g_slots;
 static uint64_t now, lock_at, expected_wait, expected_held;
 
@@ -249,8 +249,8 @@ static void test_passes(void)
 	reset(32);
 	for (unsigned int i = 0; i < 3; ++i)
 		swap_slot_use(&g_slots, i * SWAP_GROUP);
-	check_timing(8, 1);
-	assert(g_clean_diag.slot_short == 1 && g_clean_diag.slot_missing == 24);
+	check_timing(16, 1);
+	assert(g_clean_diag.slot_short == 1 && g_clean_diag.slot_missing == 16);
 	reset(16);
 	g_clean_n = 16;
 	race_after = 16;
@@ -266,6 +266,21 @@ static void test_passes(void)
 	assert(!g_clean_diag.scanned);
 	puts("PASS production passes: empty, short group, cap, exhausted/partial slots, recheck, full and stopped");
 	puts("PASS WAIT/HELD against independent lock clock; card time excluded; legacy nonempty-only totals retained");
+}
+
+/* Pages lost between the scan and the copy leave no hole in the write. */
+static void whole_groups(void)
+{
+	struct CleanBatch b;
+
+	reset(32);
+	race_after = 32 + 10;
+	assert(clean_snapshot(&b) == 10 && b.pad == SWAP_GROUP - 10);
+	assert(g_slots.used == SWAP_GROUP &&
+	       g_slots.live[b.slot[0] / SWAP_GROUP] == SWAP_GROUP);
+	reset(32);
+	assert(clean_snapshot(&b) == 32 && !b.pad && g_slots.used == 32);
+	puts("PASS a short batch holds the rest of its last group");
 }
 
 static void off_and_publication(void)
@@ -323,6 +338,7 @@ int main(void)
 {
 	scan_counts();
 	test_passes();
+	whole_groups();
 	off_and_publication();
 	return 0;
 }

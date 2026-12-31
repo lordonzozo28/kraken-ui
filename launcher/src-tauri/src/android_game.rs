@@ -39,15 +39,26 @@ pub fn external_files_dir() -> Option<std::path::PathBuf> {
     dir.ok().map(std::path::PathBuf::from)
 }
 
-/// Starts the game (BuildActivity, then GameActivity) for the install in `game` (empty: the one
-/// in the app's own folder), with host64's arguments and environment.
-pub fn start(game: &str, args: &[String], env: &[(String, String)]) -> Result<(), String> {
+/// The game build of the install in `game` (empty: the one in the app's own folder).
+fn build_of(game: &str) -> Result<String, String> {
     let folder = if game.is_empty() {
         external_files_dir().map(|d| d.join("FINAL FANTASY XI")).unwrap_or_default()
     } else {
         std::path::PathBuf::from(game)
     };
-    let build = crate::gamever::host64_build(&folder)?.ok_or("This version of the game can't be played with the app yet.")?;
+    crate::gamever::host64_build(&folder)?.ok_or_else(|| "This version of the game can't be played with the app yet.".into())
+}
+
+/// The app's game library for the install in `game`, as GameActivity names it. Android's loader
+/// finds it, and the libraries it needs, by name.
+pub fn library_for(game: &str) -> Result<std::path::PathBuf, String> {
+    Ok(format!("libgame_{}.so", build_of(game)?.replace('-', "_")).into())
+}
+
+/// Starts the game (BuildActivity, then GameActivity) for the install in `game` (empty: the one
+/// in the app's own folder), with host64's arguments and environment.
+pub fn start(game: &str, args: &[String], env: &[(String, String)]) -> Result<(), String> {
+    let build = build_of(game)?;
     let ctx = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| format!("no Java VM: {e}"))?;
     let mut jenv = vm.attach_current_thread().map_err(|e| format!("cannot reach Java: {e}"))?;

@@ -24,6 +24,7 @@
 #include "plat.h" /* plat_wii_files_inside */
 
 static int g_begun, g_exiting;
+static int g_marks; /* FFXI_WII_EXIT_MARKS=1: the stages on the TV */
 /*
  * Milliseconds of the timebase in 32 bits: one store, never torn, unlike a
  * 64-bit time read by the watchdog.
@@ -45,6 +46,8 @@ int xi_wii_exit_old(void)
 	}
 	return g_old;
 }
+
+void (*xi_wii_exit_keyboard)(void);
 
 int xi_wii_exiting(void)
 {
@@ -356,7 +359,8 @@ static void paint_one(uint32_t *fb)
 
 void xi_wii_exit_paint(void)
 {
-	if (!__atomic_load_n(&g_begun, __ATOMIC_RELAXED))
+	if (!__atomic_load_n(&g_begun, __ATOMIC_RELAXED) ||
+	    !__atomic_load_n(&g_marks, __ATOMIC_RELAXED))
 		return;
 	uint32_t *a = fb_view(VIDEO_GetCurrentFramebuffer());
 	uint32_t *b = fb_view(VIDEO_GetNextFramebuffer());
@@ -500,6 +504,9 @@ void xi_wii_exit_mark(void)
 
 void xi_wii_exit_begin(void)
 {
+	const char *e = getenv("FFXI_WII_EXIT_MARKS");
+
+	__atomic_store_n(&g_marks, e && *e == '1', __ATOMIC_RELAXED);
 	xi_wii_exit_thread();
 	xi_wii_exit_mark();
 	static int said;

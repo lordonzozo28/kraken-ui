@@ -41,7 +41,7 @@ only what changed.
 ### `Final Fantasy XI.app`
 
 `python3 tools/build_posix.py app` makes `build/Final Fantasy XI.app`: `host64` with its libraries,
-`ffxi.reg`, `icon.icns`, `runtime.json` and the bundled `assets/textures`. First-run defaults go in
+`ffxi.reg`, `icon.icns`, `runtime.json`, the bundled `assets/textures` and the HD interface's fonts. First-run defaults go in
 its `Info.plist` (`host/appdefaults.h`), so it starts from Finder with no command line:
 
 ```

@@ -105,6 +105,8 @@ def build_one(a, game):
         files = {n: os.path.join(out, n) for n in ('host64', 'runtime.json')}
     # the bundled texture packs, which host64 looks for beside itself
     files['textures'] = os.path.join(ROOT, 'assets', 'textures')
+    for font in buildinfo.GAME_FONTS:
+        files['fonts/' + font] = os.path.join(buildinfo.FONTS, font)
     return files
 
 

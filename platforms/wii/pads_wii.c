@@ -39,6 +39,10 @@ _Static_assert(!((XI_CC_A ^ WPAD_CLASSIC_BUTTON_A) |
 		 (XI_CC_RIGHT ^ WPAD_CLASSIC_BUTTON_RIGHT)),
 	       "the Classic Controller's button bits are libogc's");
 
+_Static_assert(!((XI_NC_Z ^ WPAD_NUNCHUK_BUTTON_Z) |
+		 (XI_NC_C ^ WPAD_NUNCHUK_BUTTON_C)),
+	       "the Nunchuk's button bits are libogc's");
+
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct XiPadIr g_ir[WPAD_MAX_WIIMOTES];
 /* The pointer's format was asked for on every channel. */
@@ -173,6 +177,12 @@ static void reading(const WPADData *d, u32 type, int ir_on, struct XiPadIn *r)
 		r->lmag = d->exp.classic.ljs.mag;
 		r->rang = d->exp.classic.rjs.ang;
 		r->rmag = d->exp.classic.rjs.mag;
+	}
+	r->nunchuk = type == WPAD_EXP_NUNCHUK &&
+		     d->exp.type == WPAD_EXP_NUNCHUK;
+	if (r->nunchuk) {
+		r->lang = d->exp.nunchuk.js.ang;
+		r->lmag = d->exp.nunchuk.js.mag;
 	}
 	r->ir_valid = ir_on && d->ir.valid;
 	r->ir_x = d->ir.x;

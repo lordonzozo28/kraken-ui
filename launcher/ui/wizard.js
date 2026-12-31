@@ -204,6 +204,7 @@ const say = (el, dot, text) => {
 };
 function installLine(info) {
   if (!info) return ["dot", "Checking…"];
+  if (info.unpacking) return ["dot-bad", "Not finished: the install stopped while unpacking"];
   if (!info.found) return ["dot-bad", "No game here (FFXiMain.dll is missing)"];
   if (info.supported) return ["dot-ok", `Version ${info.version} · ready to play`];
   return ["dot-warn", `Version ${info.version} · not playable with the launcher yet`];
@@ -530,6 +531,7 @@ function renderSummary() {
     row.innerHTML = '<dt></dt><dd><span class="v"></span><button type="button" class="link">Change</button></dd>';
     row.querySelector("dt").textContent = k;
     row.querySelector(".v").textContent = val;
+    row.querySelector(".v").translate = val !== v.name; // a player's own name
     row.querySelector("button").addEventListener("click", () => wzGo(WZ_STEPS.findIndex(([s]) => s === step)));
     dl.append(row);
   }

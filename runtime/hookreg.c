@@ -24,6 +24,8 @@ static unsigned int rt_nsites;
 static uint16_t rt_site_at[RT_SITES * 2]; /* hash of slot -> index + 1 */
 static struct rt_site *rt_tramp_site[RT_TRAMPS];
 
+void (*rt_site_added)(GuestFn *slot, GuestFn fn, int hook);
+
 static unsigned int rt_site_hash(const GuestFn *slot)
 {
 	uintptr_t p = (uintptr_t)slot >> 3;
@@ -154,6 +156,8 @@ static int rt_site_add(GuestFn *slot, int order, GuestFn fn, int hook)
 	s->order[i] = order;
 	s->n++;
 	rt_site_install(s, hook);
+	if (rt_site_added)
+		rt_site_added(slot, fn, hook);
 	return 0;
 }
 

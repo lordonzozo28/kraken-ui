@@ -20,6 +20,7 @@ typedef struct DisplayIn {
 	 * rest is a panel for the touch controls. 0 for the whole safe area.
 	 */
 	float portrait_game;
+	int px_w, px_h; /* the window, in pixels; 0 when not known */
 } DisplayIn;
 
 typedef struct DisplayOut {

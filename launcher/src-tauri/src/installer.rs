@@ -159,6 +159,20 @@ fn stamp(host: &Path) -> Option<serde_json::Value> {
 pub fn host_version(host: &Path) -> Option<String> {
     stamp(host).and_then(|s| s.get("version")?.as_str().map(str::to_string))
 }
+
+/// The first client version whose host64 takes the account's own addons.cfg (--addons-cfg). An older
+/// one reads the shared file only, so the account's is copied there and back.
+pub const ADDONS_CFG_FROM: &str = "0.2.81";
+
+/// Whether the client at `host` takes --addons-cfg, by its stamp.
+pub fn takes_addons_cfg(host: &Path) -> bool {
+    let numbers = |v: &str| v.split('.').map(|n| n.parse::<u32>().ok()).collect::<Option<Vec<_>>>();
+    match (host_version(host).as_deref().and_then(numbers), numbers(ADDONS_CFG_FROM)) {
+        (Some(built), Some(from)) => built >= from,
+        _ => false,
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct Status {
     /// the client the launcher would run, and whether it carries it
@@ -190,6 +204,33 @@ pub struct Progress {
     pub label: String,
     pub fraction: Option<f32>,
     pub detail: String,
+}
+
+/// How often progress may go to the window. Unpacking reports every cabinet block, hundreds of
+/// thousands of times. On Android each event the WebView has not handled yet holds a JNI global
+/// reference, and the app aborts past 51200 of them ("global reference table overflow").
+pub const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Lets a report through once per PROGRESS_EVERY, and always when its step or label changes or
+/// its step is done.
+#[derive(Default)]
+pub struct Throttle {
+    last: Option<(std::time::Instant, u32, String)>,
+}
+
+impl Throttle {
+    pub fn due(&mut self, p: &Progress) -> bool {
+        let fresh = match &self.last {
+            None => true,
+            Some((at, step, label)) => {
+                *step != p.step || *label != p.label || p.fraction.is_some_and(|f| f >= 1.0) || at.elapsed() >= PROGRESS_EVERY
+            }
+        };
+        if fresh {
+            self.last = Some((std::time::Instant::now(), p.step, p.label.clone()));
+        }
+        fresh
+    }
 }
 
 pub(crate) fn run_streamed(mut cmd: Command, on_line: &mut dyn FnMut(&str)) -> Result<(), String> {
@@ -464,6 +505,19 @@ pub(crate) fn python3() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn throttle_lets_new_steps_and_ends_through() {
+        let p = |step: u32, label: &str, fraction: f32| Progress { step, steps: 3, label: label.into(), fraction: Some(fraction), detail: String::new() };
+        let mut t = Throttle::default();
+        assert!(t.due(&p(1, "Unpacking", 0.1)));
+        assert!(!t.due(&p(1, "Unpacking", 0.2)), "too soon");
+        assert!(t.due(&p(1, "Unpacking", 1.0)), "the step's end");
+        assert!(t.due(&p(2, "Unpacking", 0.0)), "a new step");
+        assert!(t.due(&p(2, "Checking", 0.0)), "a new label");
+        std::thread::sleep(PROGRESS_EVERY);
+        assert!(t.due(&p(2, "Checking", 0.5)));
+    }
 
     #[test]
     fn source_is_found() {

@@ -32,6 +32,8 @@ window.xi = {
   on(event, fn) {
     (PROV.listeners[event] ||= []).push(fn);
   },
+  // ids of the accounts in the game (none on a phone, where the game takes the launcher's place)
+  playing: () => (typeof playing !== "undefined" ? [...playing] : []),
   toast: (msg, opts) => window.toast?.(msg, opts),
   setHooks(h) {
     Object.assign(PROV.hooks, h);
@@ -39,7 +41,8 @@ window.xi = {
   // the launcher's own state, read-only for the provider
   accounts: () => cfg?.accounts ?? [],
   selected: () => (typeof account === "function" ? account() : null),
-  phase: () => phase,
+  // an account in the game keeps its session, so it counts as signed in
+  phase: () => (typeof playing !== "undefined" && playing.has(selected) && phase === "select" ? "ready" : phase),
   // saves one account the provider changed (a portrait it took from the server, say)
   async saveAccount(a) {
     const i = cfg.accounts.findIndex((x) => x.id === a.id);

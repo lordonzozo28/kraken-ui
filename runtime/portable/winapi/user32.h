@@ -1,12 +1,23 @@
 /* USER32 and WINMM on SDL3 (user32.c). */
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 void user32_init(void);
 /* An SDL_Window already open (host64's sign-in screen, the graphics back end already on it) for
  * the game's first top-level window to take over instead of opening one: one window, start to end. */
 void user32_adopt_window(void *sdl_window);
+/*
+ * FFXI_HIDDEN=1 (tools/zonedump3ds.py): no window is ever shown, though
+ * the game is told its own is shown and has the focus. The sign-in
+ * screen's window is made hidden too.
+ */
+#ifdef XI_DUMP_TOOLS
+int user32_hidden(void);
+#else
+#define user32_hidden() 0
+#endif
 /* A full-screen device (D3D8 Windowed = FALSE) on hwnd: its window covers the display, in the
  * desktop's own mode. */
 void user32_set_fullscreen(uint32_t hwnd, int on);
@@ -24,6 +35,26 @@ int user32_focused(void);
  * the system pointer hides over the game while it has the focus.
  */
 void user32_hide_cursor(int on);
+/*
+ * Set by the host when another program shows the game (host/wall). While on()
+ * says so, no window is shown, the pointer and the keys are the other
+ * program's, and pump() pushes its events before SDL's queue is read. All of
+ * it runs on the window's thread. window is an SDL_Window.
+ */
+struct user32_remote {
+	int (*on)(void);
+	void (*pump)(void *window);
+	/* The pointer in the window's units. Returns SDL's button mask. */
+	uint32_t (*mouse)(void *window, float *x, float *y);
+	const bool *(*keys)(int *n); /* by SDL scancode */
+	void (*cursor)(int shown); /* the system pointer */
+	void (*warp)(void *window, float x, float y);
+};
+extern const struct user32_remote *user32_remote;
+/* SDL_GetMouseState and the two like it, or the remote's. */
+uint32_t user32_mouse(float *x, float *y);
+void user32_global_mouse(float *x, float *y);
+const bool *user32_keys(int *n);
 /* The SDL_Window behind a guest HWND (for the graphics layer), or NULL. */
 void *user32_sdl_window(uint32_t hwnd);
 /* A window's client size (unchanged if hwnd is not ours); the desktop's mode. */
@@ -86,6 +117,27 @@ extern int (*user32_key_filter)(int scancode, int down);
  * binds, DirectInput and window messages; 1 consumes it.
  */
 extern int (*user32_game_event_hook)(const void *sdl_event);
+/*
+ * Set by host64 when the game is in Japanese: typed UTF-8 to the game's
+ * Shift-JIS (res_sjis). With it the game sees an input method (IMM32), and
+ * takes and draws Japanese text its own way.
+ */
+extern size_t (*user32_sjis_hook)(const char *utf8, char *out, size_t cap);
+/*
+ * Set along with it: the letters the player typed and has not confirmed
+ * (xi_chat_unconfirmed). The game drops them when an input method's text
+ * arrives, so they are given back in front of that text.
+ */
+extern size_t (*user32_unconfirmed_hook)(char *out, size_t cap);
+#if !defined(FFXI_MOBILE) && !defined(FFXI_UWP) && !defined(FFXI_WII) && \
+	!defined(__SWITCH__) && !defined(__EMSCRIPTEN__)
+#define USER32_TEXT_INPUT /* a desktop, with a keyboard and SDL3 itself */
+/*
+ * Turns the window's text input on or off, if it is not already. Text being
+ * composed, or typed but not yet taken by the game, is dropped.
+ */
+void user32_text_input(uint32_t hwnd, int on);
+#endif
 /* Set by the addon host: runs once when the player quits (the window closing), before the process
  * ends. */
 extern void (*user32_quit_hook)(void);

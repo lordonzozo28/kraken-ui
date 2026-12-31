@@ -48,7 +48,7 @@ def source():
     scan = cut(mmu, 'struct CleanBatch {',
                '/*\n * Writes the batch, no lock held')
     timing = cut(mmu, 'static void clean_diag_lock(',
-                 'static void *clean_main(')
+                 '/*\n * With a store, the cleaner')
     getter = cut(mmu, 'int xi_mmu_clean_diag(', 'int xi_mmu_pressure(')
     text = cut(beat, 'static int clean_diag_text(', 'static void stack_lines(')
     scan = scan.replace('__asm__ volatile("sync" ::: "memory");', '(void)0;')

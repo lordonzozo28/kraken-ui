@@ -82,6 +82,22 @@ struct PlatWiiDirect {
 
 void plat_wii_direct_set(const struct PlatWiiDirect *ops, uint32_t bounce_kb,
 			 uint32_t bounces);
+/*
+ * File-backed pages for DAT reads into guest memory of min_kb or more, the
+ * pager reading ahead pages at a time (mmu_wii.h xi_mmu_file_map).
+ */
+void plat_wii_file_pages(uint32_t min_kb, uint32_t ahead);
+
+/*
+ * Totals: spans mapped and their KB, pager reads that fell back to libfat,
+ * big guest reads, those of files that may not be mapped (not a DAT, or a
+ * DAT written), maps that failed, and DATs seen opened for writing (past
+ * 64, every DAT counts as written).
+ */
+struct PlatWiiFilePages {
+	uint32_t maps, kb, fallback, big, nopath, failed, written;
+};
+void plat_wii_file_pages_stats(struct PlatWiiFilePages *out);
 
 /* For the way out: threads inside libfat now, and files open for writing. */
 uint32_t plat_wii_files_inside(void);
@@ -166,6 +182,12 @@ void plat_sleep_us(
 	uint32_t us); /* at least us microseconds, where the system allows less than a millisecond */
 void plat_yield(void);
 
+#if defined(__APPLE__) && !defined(FFXI_IOS)
+/* Game thread only. The deadline uses rt_monotonic_ns. */
+#define PLAT_FRAME_TIMER 1
+void plat_frame_sleep_until(uint64_t when);
+#endif
+
 /* A hint to the CPU inside a spin loop: another core is about to write. */
 static inline void plat_pause(void)
 {
@@ -240,6 +262,18 @@ plat_file_seek(PlatFile *f, int64_t offset,
 int64_t plat_file_size(PlatFile *f);
 int plat_file_truncate(PlatFile *f); /* at the current position */
 int plat_file_flush(PlatFile *f);
+/*
+ * Keeps other programs that ask from locking f until it is closed. Does not
+ * wait: 0 if another has it. 1 where the system or the disk has no locks.
+ */
+int plat_file_lock(PlatFile *f);
+/* Platforms that run several games at once. */
+#if defined(FFXI_UWP) || defined(FFXI_MOBILE) || defined(FFXI_WII) || \
+	defined(__SWITCH__) || defined(__EMSCRIPTEN__)
+#define PLAT_MANY_GAMES 0
+#else
+#define PLAT_MANY_GAMES 1
+#endif
 void plat_file_close(PlatFile *f);
 
 typedef struct PlatStat {

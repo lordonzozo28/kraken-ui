@@ -2,6 +2,8 @@
  * built-in one): recording buttons, a trigger, a hat and the sticks makes it a gamepad that reads
  * them, and the mapping is saved and comes back at the next start.
  *   clang -I host -I runtime/portable $(pkg-config --cflags sdl3) tests/host/padmap_test.c host/padmap.c \
+ *     runtime/portable/savefile.c runtime/portable/plat_posix.c \
+ *     -I runtime -I generated \
  *     $(pkg-config --libs sdl3) -o build/padmap_test && build/padmap_test */
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,6 +114,81 @@ static SDL_JoystickID attach(void)
 	return SDL_AttachVirtualJoystick(&d);
 }
 
+/*
+ * A button is recorded from the touch controls' pad, with a controller or
+ * without. The pad is never mapped.
+ */
+static void touch_pad(void)
+{
+	SDL_VirtualJoystickDesc d;
+
+	SDL_INIT_INTERFACE(&d);
+	d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+	d.vendor_id = 0x045E;
+	d.product_id = 0x028E;
+	d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+	d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+	d.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
+	d.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+	d.name = "Touch controls";
+	SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+	SDL_Joystick *pad = SDL_OpenJoystick(id);
+	SDL_Gamepad *gp = SDL_OpenGamepad(id); /* the game's (input.c) */
+
+	SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+	SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+	pump();
+	char *before = SDL_GetGamepadMappingForID(id);
+
+	expect("touch: no controller", padmap_open(), 0);
+	expect("touch: no name", padmap_device() != NULL, 0);
+	padmap_listen(16);
+	expect("touch: sticks are not recorded", padmap_listening(), -1);
+	padmap_set(0, 3);
+	padmap_listen(PADMAP_BUTTONS);
+	expect("touch: buttons are", padmap_listening(), PADMAP_BUTTONS);
+	SDL_SetJoystickVirtualButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT, true);
+	pump();
+	expect("touch: recorded", padmap_poll(), 1);
+	expect("touch: D-pad left", padmap_button(),
+	       SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+	SDL_SetJoystickVirtualButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT, false);
+	pump();
+	padmap_poll();
+	expect("touch: let go", held, 0);
+	char *after = SDL_GetGamepadMappingForID(id);
+
+	expect_str("touch: mapping untouched", after ? after : "",
+		   before ? before : "");
+	SDL_free(before);
+	SDL_free(after);
+
+	SDL_JoystickID real = attach();
+
+	pump();
+	expect("a controller takes over", padmap_open(), 1);
+	expect_str("its name", padmap_device(), "Handheld, Built-in");
+	/* some phones list a pad with nothing on it: touch still records */
+	padmap_listen(PADMAP_BUTTONS);
+	SDL_SetJoystickVirtualButton(pad, SDL_GAMEPAD_BUTTON_START, true);
+	pump();
+	expect("touch beside a controller", padmap_poll(), 1);
+	expect("touch: Start", padmap_button(), SDL_GAMEPAD_BUTTON_START);
+	pump();
+	padmap_poll();
+	expect("touch: still down, still held", held, 1);
+	SDL_SetJoystickVirtualButton(pad, SDL_GAMEPAD_BUTTON_START, false);
+	pump();
+	padmap_poll();
+	expect("touch: let go again", held, 0);
+	padmap_close();
+	SDL_CloseGamepad(gp);
+	SDL_CloseJoystick(pad);
+	SDL_DetachVirtualJoystick(id);
+	SDL_DetachVirtualJoystick(real);
+	pump();
+}
+
 int main(void)
 {
 	char dir[512], path[600];
@@ -122,6 +199,7 @@ int main(void)
 	only_virtual();
 	if (!SDL_Init(SDL_INIT_GAMEPAD))
 		return printf("SDL_Init: %s\n", SDL_GetError()), 1;
+	touch_pad();
 	padmap_init(dir);
 	SDL_JoystickID id = attach();
 	g_dev = SDL_OpenJoystick(id);

@@ -10,6 +10,7 @@
 #ifdef FFXI_WII
 #include "../memsites.h"
 #endif
+#include "../gamecore/gamecore_config.h"
 #include "k32.h"
 #include "pe.h"
 #include "thunk.h"
@@ -201,7 +202,11 @@ static void sh_IsValidLocale(Guest *g)
 }
 static void sh_IsDBCSLeadByte(Guest *g)
 {
-	RET(0, 1);
+	uint32_t c = ARG(0) & 0xFF;
+
+	RET(gamecore_language() == GAMECORE_JAPANESE &&
+		    ((c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC)),
+	    1);
 }
 
 static const char *locale_info(uint32_t type)

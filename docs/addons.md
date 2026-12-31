@@ -27,9 +27,18 @@ windows, text and images over the game's frame.
   Skip the `injected=true` copies, or put the addon's line after LuAshitacast's.
 - Addons that patch the game's code (instantchat, macrofix, fastswap and the like) work through
   translated variants of the patched functions, chosen while the addon's bytes are in place.
+- **Chinese, Japanese and Korean text** works in any font: characters a font lacks come from the
+  system's own CJK fonts, the player's language first, then from a small Noto Sans CJK the host
+  carries. To use another font, put one in `fonts/` in the data folder as `cjk.ttf`, `cjk.otf` or
+  `cjk.ttc`. Text must be UTF-8: convert the game's Shift-JIS first.
+- **Several games at once**: Windower's ipc messages reach the player's other games on the same
+  computer, so `send` works between them. `xi.game.peers()` lists the characters in those games
+  ([Multi-box](multibox.md)).
 - **Native plugins** (Ashita and Windower DLLs) don't run: they're 32-bit Windows code. Some have
   native ports as mods ([mods.md](mods.md)): Windower's Timers is `mods/timers`, so addons that
   send `timers create` and `timers delete` work.
+- **HTTPS** is not supported: Windower's `ssl` library loads, but its requests fail. Plain HTTP
+  and sockets work.
 - **Which addon makes the game stutter**: `/addon prof` lists the addons by the time they take per
   second of play (`/addon prof <name>` for one addon's events, `/addon prof reset` to start
   counting again). Frames that come late are logged in `host64.log` with the addons' share of them.
@@ -46,6 +55,7 @@ windows, text and images over the game's frame.
 | Commands, scripts, aliases | `host/svc/cmd.c`; the addon host's own (`/addon`, `//lua`, `//config`) in `host/addons/addon_cmd.c` |
 | Input, binds; the overlay takes input first as its layer | `host/svc/keys.c` (+ `user32_event_hook` in user32.c) |
 | Overlay: ImGui, text objects, primitives, textures | `host/addons/gui.cpp`, drawn as the "addons" layer of `host/svc/overlay.c` (+ `GfxDraw.scissor`) |
+| CJK glyphs for the addons' fonts | `host/addons/cjk.cpp` |
 | Ashita's ImGui manager for Lua | `host/addons/gui_lua.cpp`, `tools/addons/gen_imgui_lua.py` |
 | Native `xi.*` | `host/addons/lua_xi.c` |
 | Runtime every state starts with | `host/addons/lua/xi.lua` |

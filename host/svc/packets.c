@@ -93,6 +93,11 @@ static void set_size(uint8_t *p, size_t padded)
 	p[0] = (uint8_t)h, p[1] = (uint8_t)(h >> 8);
 }
 
+static size_t packet_size(const uint8_t *p)
+{
+	return (size_t)((p[1] >> 1) & 0x7F) * 4;
+}
+
 static void queue_packet(int outgoing, const uint8_t *p, size_t n, int handled)
 {
 	if (n < 4 || n > 0x1FC)
@@ -142,14 +147,50 @@ size_t xi_packet_last(int outgoing, uint16_t id, uint8_t *out, size_t cap,
 	return l->size ? n : 0;
 }
 
+/* What clients put before [0] and after [1] the packet being handled. */
+struct beside {
+	size_t n[2];
+	uint8_t data[2][0x200];
+};
+static struct beside *g_beside;
+
+int xi_packet_beside(int after, const uint8_t *p, size_t n)
+{
+	size_t padded = (n + 3) & ~(size_t)3;
+	struct beside *b = g_beside;
+	uint8_t *at;
+
+	after = !!after;
+	if (!b || n < 4 || padded > sizeof(b->data[0]) - b->n[after])
+		return -1;
+	at = b->data[after] + b->n[after];
+	memset(at, 0, padded);
+	memcpy(at, p, n);
+	set_size(at, padded);
+	b->n[after] += padded;
+	return 0;
+}
+
+static void copy_beside(uint8_t *out, const struct beside *b, int after,
+			const uint8_t *seq)
+{
+	memcpy(out, b->data[after], b->n[after]);
+	for (size_t i = 0; i < b->n[after]; i += packet_size(out + i)) {
+		out[i + 2] = seq[0];
+		out[i + 3] = seq[1];
+	}
+}
+
 /*
  * Run one packet through the addons. Returns 0 if blocked, else the padded
- * size, with its bytes (maybe changed) in out.
+ * size, with its bytes (maybe changed) in out. Packets put beside it are in
+ * out too.
  */
 static size_t one_packet(int outgoing, const uint8_t *p, size_t size,
 			 const uint8_t *chunk, size_t chunk_size, int injected,
 			 uint8_t *out, size_t cap)
 {
+	struct beside beside, *outer = g_beside;
 	struct xi_event e;
 
 	memset(&e, 0, sizeof(e));
@@ -165,7 +206,10 @@ static size_t one_packet(int outgoing, const uint8_t *p, size_t size,
 
 	memcpy(mod, p, size);
 	e.mod = mod, e.mod_size = size, e.mod_cap = 0x1FC;
+	beside.n[0] = beside.n[1] = 0;
+	g_beside = outgoing ? &beside : NULL;
 	xi_raise(&e);
+	g_beside = outer;
 	if (e.blocked)
 		return 0;
 	size_t n = e.mod_size;
@@ -176,11 +220,16 @@ static size_t one_packet(int outgoing, const uint8_t *p, size_t size,
 
 	if (padded > cap)
 		return 0;
+	if (beside.n[0] + padded + beside.n[1] > cap)
+		beside.n[0] = beside.n[1] = 0;
+	copy_beside(out, &beside, 0, p + 2);
+	out += beside.n[0];
 	memset(out, 0, padded);
 	memcpy(out, e.mod, n);
 	set_size(out,
 		 padded); /* an addon changed the size: update the header */
-	return padded;
+	copy_beside(out + padded, &beside, 1, p + 2);
+	return beside.n[0] + padded + beside.n[1];
 }
 
 void xi_packet_inject_handled(int outgoing, const uint8_t *p, size_t n)
@@ -191,7 +240,7 @@ void xi_packet_inject_handled(int outgoing, const uint8_t *p, size_t n)
 		queue_packet(outgoing, p, n, 0);
 		return;
 	}
-	uint8_t in[0x200] = { 0 }, out[0x200];
+	uint8_t in[0x200] = { 0 }, out[0x600];
 	size_t padded = (n + 3) & ~(size_t)3;
 
 	memcpy(in, p, n);
@@ -200,8 +249,27 @@ void xi_packet_inject_handled(int outgoing, const uint8_t *p, size_t n)
 	size_t w =
 		one_packet(outgoing, in, padded, NULL, 0, 1, out, sizeof(out));
 	--g_handling;
-	if (w)
-		queue_packet(outgoing, out, w, 1);
+	for (size_t i = 0; i < w; i += packet_size(out + i))
+		queue_packet(outgoing, out + i, packet_size(out + i), 1);
+}
+
+/* Keeps each packet of buf for xi_packet_last. */
+static void keep_last(int outgoing, const uint8_t *buf, size_t size,
+		      uint64_t now)
+{
+	size_t n;
+
+	for (; size >= 4; buf += n, size -= n) {
+		struct last_packet *l =
+			&g_last[outgoing][(buf[0] | buf[1] << 8) & 0x1FF];
+
+		n = packet_size(buf);
+		if (n < 4 || n > size)
+			return;
+		l->size = (uint16_t)n;
+		l->when = now;
+		memcpy(l->data, buf, n);
+	}
 }
 
 /*
@@ -227,20 +295,14 @@ static size_t process(int outgoing, const uint8_t *buf, size_t size,
 
 	while (off + 4 <= size) {
 		const uint8_t *p = buf + off;
-		size_t n = (size_t)((p[1] >> 1) & 0x7F) * 4;
+		size_t n = packet_size(p);
 
 		if (n < 4 || off + n > size)
 			break;
-		uint16_t id = (uint16_t)((p[0] | p[1] << 8) & 0x1FF);
 		size_t w = one_packet(outgoing, p, n, buf + 0x1C, size - 0x1C,
 				      0, out + o, cap - o);
-		if (w && outgoing < LAST_DIRS) {
-			struct last_packet *l = &g_last[outgoing][id];
-
-			l->size = (uint16_t)w;
-			l->when = now;
-			memcpy(l->data, out + o, w);
-		}
+		if (outgoing < LAST_DIRS)
+			keep_last(outgoing, out + o, w, now);
 		o += w;
 		off += n;
 	}
@@ -305,24 +367,9 @@ static int packets_wanted(int outgoing)
  */
 static void record_last(int outgoing, const uint8_t *buf, size_t size)
 {
-	uint64_t now = rt_monotonic_ns() / 1000000ull;
-
-	if (outgoing >= LAST_DIRS)
-		return;
-	for (size_t off = 0x1C; off + 4 <= size;) {
-		const uint8_t *p = buf + off;
-		size_t n = (size_t)((p[1] >> 1) & 0x7F) * 4;
-
-		if (n < 4 || off + n > size)
-			break;
-		struct last_packet *l =
-			&g_last[outgoing][(p[0] | p[1] << 8) & 0x1FF];
-
-		l->size = (uint16_t)n;
-		l->when = now;
-		memcpy(l->data, p, n);
-		off += n;
-	}
+	if (outgoing < LAST_DIRS && size > 0x1C)
+		keep_last(outgoing, buf + 0x1C, size - 0x1C,
+			  rt_monotonic_ns() / 1000000ull);
 }
 
 static uint8_t g_pbuf[2][0x4000];

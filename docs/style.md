@@ -156,7 +156,8 @@ python3 tools/lint.py --setup
 ```
 
 installs pinned clang-format and pylint into `build/lint/` and downloads
-the kernel's `checkpatch.pl` (checksum verified). Then:
+the kernel's `checkpatch.pl` (checksum verified). On Ubuntu and Debian it
+needs the `python3-venv` package. Then:
 
 ```bash
 python3 tools/lint.py
@@ -164,7 +165,8 @@ python3 tools/lint.py
 
 checks committed and uncommitted changes against `upstream/main` if you
 have fetched it, otherwise `origin/main`. It reports only problems on
-lines you added or changed.
+lines you added or changed. It needs that branch and its history: a clone
+made with `--depth` or `--single-branch` lacks them.
 
 - Use `--base REF` if your pull request targets another branch.
 - `--all` checks whole files instead of changed lines.

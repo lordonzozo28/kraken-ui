@@ -38,3 +38,21 @@ int gxzone_box(uint32_t vb, uint32_t mem, uint32_t first, uint32_t prim,
  * resume (a box gxzone_box gave stays the box while it is the same)
  */
 uint32_t gxzone_gen(void);
+/*
+ * For a console that swaps. fetch(ea, size, frame) is whether these vertices
+ * have to wait to be read back, and asks for them. While gxzone_may_wait is
+ * set, a draw with no entry yet then gets none, and gxzone_waits says so.
+ */
+void gxzone_fetch_hook(int (*fetch)(uint32_t ea, uint32_t size,
+				    uint32_t frame));
+void gxzone_may_wait(int on);
+int gxzone_waits(void);
+/* whether an entry that has no list has to wait for its vertices */
+int gxzone_list_waits(const void *owner);
+/* the entry is drawn from a list outside the cache (host/zgx_own.h) */
+void gxzone_drawn_outside(const void *owner);
+/*
+ * the vertices of a zone draw's entry (struct GfxNative.owner), nine host words
+ * each, for the caller to write over until the next call; NULL: no memory
+ */
+uint32_t *gxzone_words(const void *owner, uint32_t *n);

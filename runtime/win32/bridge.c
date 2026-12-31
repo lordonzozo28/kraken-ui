@@ -463,7 +463,11 @@ void bridge_trace_open(const char *base)
 static uint16_t host_fcw(void)
 {
 	uint16_t w;
-	__asm fnstcw w return w;
+
+	__asm {
+		fnstcw w
+	}
+	return w;
 }
 
 static void set_host_fcw(uint16_t w)

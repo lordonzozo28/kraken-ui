@@ -255,6 +255,8 @@ PORTABLE = ['runtime\\runtime.c', 'runtime\\portable\\plat_win.c', 'runtime\\por
             'runtime\\portable\\winapi\\k32_misc.c', 'runtime\\portable\\gamecore\\gamecore_presence.c',
             'runtime\\portable\\geometry\\geometry_simd.c', 'runtime\\portable\\geometry\\geometry_guest.c']
 PORTABLE += ['runtime\\hookreg.c']  # the hook registry (runtime.h)
+PORTABLE += ['runtime\\portable\\savefile.c',
+             'runtime\\portable\\recfile.c']
 
 
 def msvc_env(arch='x86'):
@@ -368,7 +370,9 @@ def recomp(out, extra):
             f.write(text)
     run([sys.executable, 'recomp/recomp.py', '--meta', META, '--image', IMAGE, '--retail', RETAIL, '--out', out]
         + (['--hooks', hooks] if hooks else []) + (['--wraps', wraps] if wraps else [])
-        + (['--patches', patches] if BUILD['patches'] else []) + extra)
+        + (['--patches', patches] if BUILD['patches'] else [])
+        + (['--keep-returns', ','.join(section('stack_returns').values())]
+           if section('stack_returns') else []) + extra)
 
 
 def difftest(env):
@@ -479,6 +483,7 @@ HOST_BASE = ['runtime\\portable\\winapi\\user32.c', 'runtime\\portable\\winapi\\
              'host\\frametrace.c', 'host\\pace.c',
              'host\\kzpose.c', 'host\\kzpose_core.c', 'host\\kzpose_fast.c',
              'host\\kzpose_trace.c', 'host\\calclight.c', 'host\\envfast.c',
+             'host\\collfast.c',
              'host\\mathfast.c', 'host\\ftol.c', 'host\\uifast.c',
              'host\\uipkt.c', 'host\\kzdraw.c',
              'host\\svc\\life.c', 'host\\svc\\config.c', 'host\\svc\\svc.c',
@@ -488,8 +493,12 @@ HOST_BASE = ['runtime\\portable\\winapi\\user32.c', 'runtime\\portable\\winapi\\
              'host\\svc\\overlay.c', 'host\\svc\\cmd.c', 'host\\svc\\panel.c',
              'host\\svc\\clock.c',
              'host\\svc\\draw.c', 'host\\svc\\gameui.c',
-             'host\\svc\\claims.c',
-             'host\\svc\\mods.c', 'host\\mod_list.c',
+             'host\\svc\\claims.c', 'host\\svc\\contact.c',
+             'host\\svc\\skin.c',
+             'host\\svc\\ipc.c',
+             'host\\svc\\ipc_local.c', 'host\\svc\\peers.c',
+             'host\\svc\\peers_game.c',
+             'host\\svc\\mods.c', 'host\\svc\\undo.c', 'host\\mod_list.c',
              'generated\\mods\\mods_table.c'] + mods.sources('\\')
 HOST_SOURCES = HOST_BASE + GFX_SOURCES
 # mbedtls: the LandSandBoat sign-in's TLS when SChannel has no TLS 1.3
@@ -522,6 +531,7 @@ HOST_LIBS = ['synchronization.lib', 'ws2_32.lib', 'advapi32.lib', 'bcrypt.lib', 
 # LuaJIT (built by its own msvcbuild.bat in a copy of its tree), Dear ImGui,
 # LuaSocket (Winsock back end) and LuaFileSystem.
 ADDON_DIR = os.path.join(ROOT, 'host', 'addons')
+MOD_DIR = os.path.join(ROOT, 'host', 'mods')  # the mods ride on the addon host
 IMGUI = ['third_party\\imgui\\' + f for f in ('imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp',
                                                 'imgui_demo.cpp')] + ['third_party\\imgui\\misc\\cpp\\imgui_stdlib.cpp']
 LUASOCKET = ['third_party\\luasocket\\src\\' + f for f in ('luasocket.c', 'timeout.c', 'buffer.c', 'io.c', 'auxiliar.c',
@@ -585,9 +595,11 @@ def addon_objects(env, cflags, objdir, uwp=False):
     """The addon host's objects and LuaJIT's library, compiled with the host's C flags (C++: the same
     runtime, C++17)."""
     run([sys.executable, 'tools/embed_lua.py'])
-    names = sorted(os.listdir(ADDON_DIR))
-    c = ['host\\addons\\' + f for f in names if f.endswith('.c')] + ['generated\\addons_lua.c']
-    cpp = ['host\\addons\\' + f for f in names if f.endswith('.cpp')]
+    names = ['addons\\' + f for f in sorted(os.listdir(ADDON_DIR))]
+    names += ['mods\\' + f for f in sorted(os.listdir(MOD_DIR))]
+    c = ['host\\' + f for f in names if f.endswith('.c')]
+    c += ['generated\\addons_lua.c']
+    cpp = ['host\\' + f for f in names if f.endswith('.cpp')]
     sdl_inc = ['/I', os.path.join(SDL3, 'include')]
     cxx = [f for f in cflags if f != '/std:c11'] + ['/std:c++17', '/EHsc', '/Zc:__cplusplus']
     objs = compile_stale(env, c, objdir + '\\addons', ADDON_INCLUDES + sdl_inc + HOST_INCLUDES + ['/I', 'runtime\\portable'], cflags)
@@ -678,16 +690,19 @@ def fsr_dlls(out):
         shutil.copy(path, os.path.join(ROOT, out))
 
 
-def host64(env):
+def host64(env, name='host64', extra=(), game=None, more=()):
     """The 64-bit game host: FFXiMain and FFXi.dll translated, the portable runtime, SDL3."""
-    objs = game_objects(env)
+    objs = game_objects(env) if game is None else game
     sdl_inc, sdl_lib = sdl3()
     rt_shaders(env)
-    objs += compile_stale(env, PORTABLE + HOST_SOURCES + MULTI_SOURCES,
-                          'build\\host64', sdl_inc + HOST_INCLUDES,
-                          CFLAGS64 + MULTI_CFLAGS)
-    objs += addon_objects(env, CFLAGS64, 'build\\host64')
-    objs += mbedtls_objects(env, 'build\\host64')
+    cflags = CFLAGS64 + list(extra)
+    objdir = 'build\\' + name
+    objs += compile_stale(env, PORTABLE + HOST_SOURCES + MULTI_SOURCES
+                          + list(more), objdir, sdl_inc + HOST_INCLUDES,
+                          cflags + MULTI_CFLAGS)
+    objs += addon_objects(env, cflags, objdir)
+    objs += mbedtls_objects(env, objdir)
+
     # Addons' ffi.C looks in the exe's own exports first, then the CRT,
     # kernel32, user32 and gdi32. The D3DX and gdifonts stand-ins
     # (host/addons/d3d_ffi.c, gdifont_ffi.c) are __declspec(dllexport), so
@@ -695,13 +710,64 @@ def host64(env):
     # Win32 functions are the real ones (win32_ffi.c is empty on Windows).
     # Functions in other DLLs (winmm's PlaySound, shell32) need xi.lua to
     # ffi.load the real DLL instead of mapping them to ffi.C.
-    objs.append(host_resources(env, 'build\\host64'))
+    objs.append(host_resources(env, objdir))
     # /MAP: tools/debug/sample_report.py reads FFXI_SAMPLE's samples against it
-    run(['link', '/nologo', '/OUT:build\\host64.exe', '/MANIFEST:NO', '/MAP:build\\host64.map', '/MACHINE:X64', sdl_lib] + HOST_LIBS + objs, env)
+    run(['link', '/nologo', f'/OUT:build\\{name}.exe', '/MANIFEST:NO',
+         f'/MAP:build\\{name}.map', '/MACHINE:X64', sdl_lib]
+        + HOST_LIBS + objs, env)
     shutil.copy(os.path.join(SDL3, 'lib', 'x64', 'SDL3.dll'), os.path.join(ROOT, 'build'))
     fsr_dlls('build')
     buildinfo.stamp(os.path.join(ROOT, 'build', 'runtime.json'))
-    print('built build\\host64.exe; run: build\\host64.exe --game "%s" ...' % BUILD['game'])
+    game = BUILD['game']
+    print(f'built build\\{name}.exe; '
+          f'run: build\\{name}.exe --game "{game}" ...')
+
+
+def host64_capture(env):
+    """host64 that captures calls for the replay benchmark.
+
+    XI_CAPTURE_FNS names the game functions, as hex addresses separated by
+    commas. They are translated as wraps into generated/capture-all, which
+    runtime/portable/capture.c hooks. It builds build/host64-cap.exe;
+    tests/bench/README.md says how to run it.
+    """
+    fns = [f.strip().lower().removeprefix('0x')
+           for f in os.environ.get('XI_CAPTURE_FNS', '').split(',')
+           if f.strip()]
+    if not fns:
+        raise SystemExit('host64-capture: set XI_CAPTURE_FNS')
+    gen = 'generated\\capture-all'
+    translate()
+    BUILD['wraps'] = dict(BUILD['wraps'],
+                          **{f'cap_{f}': f'0x{f}' for f in fns})
+    recomp(gen, ['--all'])
+    fns_h = os.path.join(ROOT, gen, 'capture_fns.h')
+    text = ('/* generated by tools/build.py host64-capture */\n'
+            '#define CAPTURE_FNS ' + ' '.join(f'X({f})' for f in fns) + '\n')
+    if (not os.path.exists(fns_h) or
+            open(fns_h, encoding='utf-8').read() != text):
+        with open(fns_h, 'w', encoding='utf-8') as f:
+            f.write(text)
+    src = sorted(os.listdir(os.path.join(ROOT, gen)))
+    objs = compile_stale(env, [gen + '\\' + f for f in src if f.endswith('.c')],
+                         'build\\capture-all64', ['/I', gen], CFLAGS64)
+    ffxi = sorted(os.listdir(os.path.join(ROOT, 'generated', 'ffxi')))
+    objs += compile_stale(env, ['generated\\ffxi\\' + f for f in ffxi
+                                if f.endswith('.c')],
+                          'build\\ffxi64', ['/I', 'generated\\ffxi'], CFLAGS64)
+    host64(env, 'host64-cap', ['/DRT_CAPTURE', '/I', gen], objs,
+           ['runtime\\portable\\capture.c'])
+
+
+def host64_dump(env):
+    """host64 with the dump tools for the 3DS converters: build/host64-dump.exe.
+
+    It adds the zone dump (host/zone_dump.c, FFXI_ZONE_DUMP), the effect
+    recorder (FFXI_FXREC) and the hidden-window, read-only pipeline cache
+    and open-log switches they need. The normal host64 has none of them.
+    """
+    host64(env, 'host64-dump', ['/DXI_DUMP_TOOLS', '/DXI_ZONE_DUMP'], None,
+           ['host\\zone_dump.c'])
 
 
 def host64_gl(env):
@@ -768,10 +834,18 @@ def uwp_lib(env):
 
 def gfxtest(env):
     """The back end alone (gfx_test), then the D3D8 front end on it through its COM thunks (d3d8_test)."""
+    global BUILD  # pylint: disable=global-statement
+    if BUILD is None:
+        BUILD = buildinfo.newest()
+    write_build_h()
     sdl_inc, sdl_lib = sdl3()
     rt_shaders(env)
-    objs = compile_stale(env, GFX_SOURCES + ['tests\\gfx\\gfx_test.c'], 'build\\gfxtest', sdl_inc, CFLAGS64)
-    run(['link', '/nologo', '/OUT:build\\gfx_test.exe', '/MACHINE:X64', sdl_lib] + GFX_LIBS + objs, env)
+    sources = GFX_SOURCES + ['runtime\\portable\\recfile.c',
+                             'runtime\\portable\\plat_win.c',
+                             'tests\\gfx\\gfx_test.c']
+    objs = compile_stale(env, sources, 'build\\gfxtest', sdl_inc, CFLAGS64)
+    run(['link', '/nologo', '/OUT:build\\gfx_test.exe', '/MACHINE:X64',
+         sdl_lib, 'synchronization.lib'] + GFX_LIBS + objs, env)
     shutil.copy(os.path.join(SDL3, 'lib', 'x64', 'SDL3.dll'), os.path.join(ROOT, 'build'))
     run(['build\\gfx_test.exe'], env)
     objs = compile_stale(env, PORTABLE + GFX_SOURCES + ['runtime\\portable\\winapi\\user32.c', 'runtime\\portable\\winapi\\input.c',
@@ -798,13 +872,14 @@ def gfxtest_gl(env):
 
 
 def heaptest(env):
-    """Tests contended guest heap allocation without game data."""
-    sources = ['runtime\\portable\\plat_win.c',
-               'runtime\\portable\\gwin.c', 'tests\\runtime\\heap_lock_test.c']
-    objs = compile_stale(env, sources, 'build\\heaptest', [], CFLAGS64)
-    run(['link', '/nologo', '/OUT:build\\heap_lock_test.exe',
-         '/MACHINE:X64', 'synchronization.lib'] + objs, env)
-    run(['build\\heap_lock_test.exe'], env)
+    """Tests the guest heap without game data."""
+    for name in ('heap_lock_test', 'heap_tail_test'):
+        sources = ['runtime\\portable\\plat_win.c',
+                   'runtime\\portable\\gwin.c', f'tests\\runtime\\{name}.c']
+        objs = compile_stale(env, sources, f'build\\{name}', [], CFLAGS64)
+        run(['link', '/nologo', f'/OUT:build\\{name}.exe',
+             '/MACHINE:X64', 'synchronization.lib'] + objs, env)
+        run([f'build\\{name}.exe'], env)
 
 
 def sdltest(env):
@@ -823,12 +898,16 @@ def main():
     targets = {'difftest': difftest, 'host': host, 'boot64': boot64, 'host64': host64, 'host64-gl': host64_gl,
                'host64-headless': host64_headless, 'uwp-lib': uwp_lib,
                'gfxtest': gfxtest, 'gfxtest-gl': gfxtest_gl,
-               'heaptest': heaptest, 'sdltest': sdltest}
+               'heaptest': heaptest, 'sdltest': sdltest,
+               'host64-capture': host64_capture,
+               'host64-dump': host64_dump}
     if what not in targets:
         raise SystemExit('targets: ' + ', '.join(targets))
-    env = msvc_env('x64' if what in ('boot64', 'host64', 'host64-gl', 'host64-headless', 'uwp-lib', 'gfxtest',
-                                     'gfxtest-gl', 'heaptest',
-                                     'sdltest') else 'x86')
+    x64 = ('boot64', 'host64', 'host64-gl', 'host64-capture',
+           'host64-dump',
+           'host64-headless', 'uwp-lib', 'gfxtest', 'gfxtest-gl', 'heaptest',
+           'sdltest')
+    env = msvc_env('x64' if what in x64 else 'x86')
     # the others translate the game: they need the build prepare.py chose
     if what not in ('gfxtest', 'gfxtest-gl', 'heaptest', 'sdltest'):
         if BUILD is None:

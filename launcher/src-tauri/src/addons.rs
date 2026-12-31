@@ -13,9 +13,10 @@
 //!   <data>/addons.cfg                        "Name = on" for the addons that load with the game
 //!   <data>/account-addons/<id>.cfg           an account's own addons.cfg (account_cfg)
 //!
-//! Installed addons are shared; which of them are on is each account's. host64 reads and writes
-//! <data>/addons.cfg only (its in-game Config > Addons too), so the account's file is copied there
-//! when its game starts (for_launch) and back when it ends (after_game). One game runs at a time.
+//! Installed addons are shared; which of them are on is each account's. The game gets the account's
+//! file (--addons-cfg) and writes it too (its Config > Addons), so two games never share one. A
+//! client from before that option uses <data>/addons.cfg only: the account's file is copied there
+//! when its game starts (for_launch) and back when it ends (after_game).
 //!
 //! XI on Anything's own addons (kind xi) have no registry; they are installed from a file.
 //!
@@ -739,7 +740,12 @@ fn copy_cfg(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
-/// Puts the account's addons.cfg where host64 reads it, before its game starts.
+/// The account's addons.cfg, for the game's --addons-cfg.
+pub fn game_cfg(data: &Path, account: &str) -> Result<PathBuf, String> {
+    account_cfg(data, Some(account))
+}
+
+/// Puts the account's addons.cfg where a client without --addons-cfg reads it, before its game starts.
 pub fn for_launch(data: &Path, account: &str) -> Result<(), String> {
     let own = account_cfg(data, Some(account))?;
     if own == cfg_path(data) {
@@ -1613,7 +1619,12 @@ mod tests {
         assert_eq!(on("b").get("fps"), Some(&false));
         assert_eq!(on("b").get("distance"), None);
 
-        // the game gets the account's, and what it changes stays the account's
+        // each game gets its account's own file, and the shared one stays as it was
+        assert_ne!(game_cfg(&dir, "a").unwrap(), game_cfg(&dir, "b").unwrap());
+        assert_eq!(read_cfg(&game_cfg(&dir, "b").unwrap()).get("fps"), Some(&false));
+        assert_eq!(read_cfg(&cfg_path(&dir)).get("fps"), Some(&true));
+
+        // an older client gets the account's in the shared file, and what it changes stays the account's
         for_launch(&dir, "b").unwrap();
         assert_eq!(read_cfg(&cfg_path(&dir)).get("fps"), Some(&false));
         set_cfg(&cfg_path(&dir), "timers", true).unwrap(); // turned on in the game

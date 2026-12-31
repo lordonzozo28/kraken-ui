@@ -309,14 +309,22 @@ return function(windower, h)
             return p
         end
         local pi = player_index()
+        local extra = from_wev('get_player_extra')
         local main, sub = num(player('MainJob')), num(player('SubJob'))
+        local main_level, sub_level = num(player('MainJobLevel')), num(player('SubJobLevel'))
+        -- After a zone-in, memory has no job until the stats packet, some
+        -- seconds later. The zone-in packet has it.
+        if main == 0 and type(extra) == 'table' then
+            main, main_level = num(extra.main_job_id), num(extra.main_job_level)
+            sub, sub_level = num(extra.sub_job_id), num(extra.sub_job_level)
+        end
         local main_s, main_f = job(main)
         local p = {
             name = (pi and cstr(ent(pi, 'Name'))) or cstr(member(0, 'Name')) or '',
             id = (pi and ent(pi, 'ServerId')) or member(0, 'ServerId') or 0,
             index = pi or 0,
             main_job_id = main, main_job = main_s, main_job_full = main_f,
-            main_job_level = num(player('MainJobLevel')),
+            main_job_level = main_level,
             status = pi and num(ent(pi, 'Status')) or 0,
             nation = num(player('Nation')),
             item_level = num(player('ItemLevel')),
@@ -339,7 +347,7 @@ return function(windower, h)
         p.sub_job_id, p.sub_job_level = sub, 0
         if sub > 0 then
             p.sub_job, p.sub_job_full = job(sub)
-            p.sub_job_level = num(player('SubJobLevel'))
+            p.sub_job_level = sub_level
         end
         for id = 1, 22 do
             p.jobs[JOBS[id]] = game.job_level(id) or 0
@@ -363,7 +371,6 @@ return function(windower, h)
         p.follow_index = f and f ~= 0 and f or nil
         p.autorun = num(game.autofollow(P('autofollow_t', 'IsAutoRunning'))) ~= 0
         -- Packets know merits, job points and the linkshell better.
-        local extra = from_wev('get_player_extra')
         if type(extra) == 'table' then
             for k, v in pairs(extra) do
                 if p[k] == nil or k == 'merits' or k == 'job_points' or k == 'linkshell' or k == 'linkshell_slot' then
@@ -384,7 +391,7 @@ return function(windower, h)
         local li = logged_in()
         local i = {
             logged_in = li,
-            language = 'English',
+            language = xi.res.default_lang() == 1 and 'Japanese' or 'English',
             time = t % 1440,
             day = math.floor((t % 11520) / 1440),
             moon = moon,

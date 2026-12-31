@@ -34,9 +34,14 @@
  * again in the next batch. The pack holds at most FFXI_TEXCACHE_MB (1024)
  * megabytes. A batch that would pass that starts the pack over.
  *
- * FFXI_TEXCACHE=0 runs D3DX alone. FFXI_TEXCACHE=check also runs D3DX on
- * every hit and logs each difference from the pack. Each burst logs its
- * hits, misses and time.
+ * A game locks its pack while it runs. Another game started meanwhile takes
+ * the first free one of texcache.2.pack, texcache.3.pack and so on, and the
+ * cache is off for a game that finds all PACKS_MAX taken.
+ *
+ * FFXI_TEXCACHE=0 runs D3DX alone, the default on the Wii, where a burst of
+ * loads keeps 4 MB. FFXI_TEXCACHE=1 turns it on. FFXI_TEXCACHE=check also
+ * runs D3DX on every hit and logs each difference from the pack. Each burst
+ * logs its hits, misses and time.
  */
 #include "texcache.h"
 
@@ -165,6 +170,7 @@ typedef struct {
 } BatchHeader;
 
 #define BATCH_MAGIC 0x42435458u /* "XTCB" */
+#define PACKS_MAX 8
 
 static int g_mode; /* 0 off, 1 on, 2 check */
 static char g_path[1100];
@@ -340,9 +346,29 @@ static int batch_load(uint64_t pos, uint64_t size, uint64_t *next)
 	return ok;
 }
 
-static void pack_open(void)
+/* Opens and locks the first pack in dir that no other game has. */
+static PlatFile *pack_take(const char *dir)
 {
-	g_f = plat_file_open(g_path, PLAT_READ | PLAT_WRITE | PLAT_CREATE);
+	for (int i = 1; i <= PACKS_MAX; i++) {
+		char number[8] = "";
+
+		if (i > 1)
+			snprintf(number, sizeof(number), ".%d", i);
+		snprintf(g_path, sizeof(g_path), "%s%ctexcache%s.pack", dir,
+			 plat_path_sep, number);
+		PlatFile *f = plat_file_open(g_path, PLAT_READ | PLAT_WRITE |
+							     PLAT_CREATE);
+
+		if (!f || plat_file_lock(f))
+			return f;
+		plat_file_close(f);
+	}
+	return NULL;
+}
+
+static void pack_open(const char *dir)
+{
+	g_f = pack_take(dir);
 	if (!g_f) {
 		rt_log("[texcache] cannot open %s: off\n", g_path);
 		g_mode = 0;
@@ -710,19 +736,22 @@ static void texcache_end(void)
 void texcache_setup(const char *data_dir)
 {
 	const char *s = getenv("FFXI_TEXCACHE");
-	int mode = !s ? 1 : !strcmp(s, "check") ? 2 : strcmp(s, "0") != 0;
+#ifdef FFXI_WII
+	const int usual = 0;
+#else
+	const int usual = 1;
+#endif
+	int mode = !s ? usual : !strcmp(s, "check") ? 2 : strcmp(s, "0") != 0;
 #if HAVE_TEXCACHE
 	if (!mode)
 		return;
 	char dir[1000];
 	if (!data_dir && !cache_dir(dir, sizeof dir))
 		return;
-	snprintf(g_path, sizeof g_path, "%s%ctexcache.pack",
-		 data_dir ? data_dir : dir, plat_path_sep);
 	const char *mb = getenv("FFXI_TEXCACHE_MB");
 	g_cap = (mb && atoi(mb) > 0 ? (uint64_t)atoi(mb) : 1024) << 20;
 	g_mode = mode;
-	pack_open();
+	pack_open(data_dir ? data_dir : dir);
 	if (!g_mode)
 		return;
 	RT_WRAP(d3dx_load_surface, RT_ORDER_NORMAL, d3dx_load_surface);

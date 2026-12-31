@@ -19,6 +19,7 @@
 #include "build.h" /* FFXI_CHARS_PTR, per retail build */
 #include "gamecore.h"
 #include "gamecore_config.h"
+#include "../gwin.h"
 #include "../plat.h"
 #include "../vfs.h"
 
@@ -700,6 +701,7 @@ static void s926_read(Guest *g)
 	FileChannel *c = chan_of(ARG(0));
 	if (!c || !c->f)
 		RETC(0xFFFFD800u);
+	gheap_file_buffer(ARG(1));
 	int64_t n = plat_file_read(c->f, ARGP(1), ARG(2));
 	c->bytes = n < 0 ? 0 : (int32_t)n;
 	RETC(n < 0 ? 0xFFFFD800u : 0u);

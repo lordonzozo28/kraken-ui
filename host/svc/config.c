@@ -5,8 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../runtime/portable/savefile.h"
+
 #define CFG_MAX 512
-#define ROWS_MAX 32
+#define ROWS_MAX 64
 
 struct cfg_entry {
 	char section[48];
@@ -16,7 +18,7 @@ struct cfg_entry {
 
 static struct cfg_entry g_cfg[CFG_MAX];
 static int g_cfg_n;
-static char g_cfg_path[1100];
+static struct savefile g_file;
 
 static void copy(char *dst, const char *src, size_t n)
 {
@@ -49,19 +51,8 @@ static struct cfg_entry *put(const char *section, const char *key,
 }
 
 /* Each section once, in the order it first appears, then its keys. */
-static void save(void)
+static void write_all(struct savetext *t)
 {
-	char tmp[1110];
-	FILE *f;
-
-	if (!g_cfg_path[0])
-		return;
-	snprintf(tmp, sizeof(tmp), "%s.tmp", g_cfg_path);
-	f = fopen(tmp, "w");
-	if (!f) {
-		fprintf(stderr, "[config] cannot write %s\n", tmp);
-		return;
-	}
 	for (int i = 0; i < g_cfg_n; ++i) {
 		int seen = 0;
 
@@ -69,40 +60,29 @@ static void save(void)
 			seen = !strcmp(g_cfg[j].section, g_cfg[i].section);
 		if (seen)
 			continue;
-		fprintf(f, "%s[%s]\n", i ? "\n" : "", g_cfg[i].section);
+		savetext_add(t, "%s[%s]\n", i ? "\n" : "", g_cfg[i].section);
 		for (int j = i; j < g_cfg_n; ++j)
 			if (!strcmp(g_cfg[j].section, g_cfg[i].section))
-				fprintf(f, "%s=%s\n", g_cfg[j].key,
-					g_cfg[j].value);
+				savetext_add(t, "%s=%s\n", g_cfg[j].key,
+					     g_cfg[j].value);
 	}
-	if (fclose(f)) {
-		fprintf(stderr, "[config] cannot write %s\n", tmp);
-		return;
-	}
-#ifdef _WIN32
-	/* rename() on Windows will not replace a file */
-	remove(g_cfg_path);
-#endif
-	if (rename(tmp, g_cfg_path))
-		fprintf(stderr, "[config] cannot replace %s\n", g_cfg_path);
 }
 
-void config_load(const char *data_dir)
+static void save(void)
+{
+	struct savetext t = { NULL, 0, 0 };
+
+	if (!g_file.path[0])
+		return;
+	write_all(&t);
+	savefile_save(&g_file, &t);
+}
+
+static void read_all(const char *path)
 {
 	char line[512], section[48] = "";
-	size_t n;
-	int slash;
-	FILE *f;
+	FILE *f = fopen(path, "r");
 
-	g_cfg_n = 0;
-	g_cfg_path[0] = 0;
-	if (!data_dir || !data_dir[0])
-		return;
-	n = strlen(data_dir);
-	slash = data_dir[n - 1] == '/' || data_dir[n - 1] == '\\';
-	snprintf(g_cfg_path, sizeof(g_cfg_path), "%s%smods.cfg", data_dir,
-		 slash ? "" : "/");
-	f = fopen(g_cfg_path, "r");
 	if (!f)
 		return;
 	while (fgets(line, sizeof(line), f)) {
@@ -126,6 +106,24 @@ void config_load(const char *data_dir)
 			break;
 	}
 	fclose(f);
+}
+
+void config_load(const char *data_dir)
+{
+	struct savetext t = { NULL, 0, 0 };
+	char path[1100] = "";
+
+	g_cfg_n = 0;
+	if (data_dir && data_dir[0]) {
+		size_t n = strlen(data_dir);
+		int slash = data_dir[n - 1] == '/' || data_dir[n - 1] == '\\';
+
+		snprintf(path, sizeof(path), "%s%smods.cfg", data_dir,
+			 slash ? "" : "/");
+		read_all(path);
+		write_all(&t);
+	}
+	savefile_open(&g_file, path, &t);
 }
 
 const char *config_get(const char *section, const char *key, const char *dflt)
@@ -192,7 +190,12 @@ static int g_nrows;
 
 int config_row_add(const struct config_row *r)
 {
-	if (g_nrows == ROWS_MAX || r->nopt < 2 || r->nopt > 5)
+	int slider = !r->nopt && r->hi > r->lo;
+
+	for (int i = 0; i < g_nrows; ++i)
+		if (g_rows[i] == r)
+			return 0;
+	if (g_nrows == ROWS_MAX || (!slider && (r->nopt < 2 || r->nopt > 5)))
 		return -1;
 	g_rows[g_nrows++] = r;
 	return 0;

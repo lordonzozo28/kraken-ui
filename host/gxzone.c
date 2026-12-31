@@ -40,7 +40,7 @@
  * FFXI_GX_ZONE_DRY=1: on any host, the entries made (no lists) and each zone
  * draw's vertices compared with what its entry was built from (a buffer written
  * without the lock the cache follows); the game draws as ever.
- * FFXI_GX_ZONE_LOG=1: a "[gxzone]" line every 2 s. FFXI_GX_ZONE_KB (2048): the
+ * FFXI_GX_ZONE_LOG=1: a "[gxzone]" line every 2 s. FFXI_GX_ZONE_KB (2688): the
  * cache's cap (its lists and entries); FFXI_GX_ZONE_BUILD_KB (256): a frame's
  * builds.
  */
@@ -61,6 +61,7 @@ static int g_dry; /* FFXI_GX_ZONE_DRY */
 static int g_log; /* FFXI_GX_ZONE_LOG */
 static int g_ready; /* the cache made, the hooks set */
 static int g_paused;
+static int g_point_positions;
 static struct GxzCache g_cache;
 static uint32_t g_frame;
 /*
@@ -118,6 +119,22 @@ static int can_record(void *owner)
 	       gxz_may_room(&g_cache, e->n * GXZ_STRIDE);
 }
 
+/* g_words made large enough for n vertices */
+static int words_room(uint32_t n)
+{
+	const uint32_t need = n * GXZ_WORDS, cap = need < 4096 ? 4096 : need;
+	uint32_t *w;
+
+	if (need <= g_words_cap)
+		return 1;
+	w = (uint32_t *)realloc(g_words, (size_t)cap * 4);
+	if (!w)
+		return 0;
+	g_words = w;
+	g_words_cap = cap;
+	return 1;
+}
+
 /*
  * the entry's vertices for a recording of list_bytes, the budget charged (not
  * at the frame it was built) and room sought for the list, as nine host words
@@ -131,16 +148,8 @@ static const uint32_t *words(void *owner, uint32_t list_bytes)
 	if (!gxz_take(&g_cache, list_bytes > read ? list_bytes : read,
 		      e->built_frame == g_frame ? 0u : read))
 		return ++g_n.waiting, (const uint32_t *)NULL;
-	if (e->n * GXZ_WORDS > g_words_cap) {
-		uint32_t cap = e->n * GXZ_WORDS < 4096 ? 4096 :
-							 e->n * GXZ_WORDS;
-		uint32_t *w = (uint32_t *)realloc(g_words, (size_t)cap * 4);
-
-		if (!w)
-			return ++g_n.waiting, (const uint32_t *)NULL;
-		g_words = w;
-		g_words_cap = cap;
-	}
+	if (!words_room(e->n))
+		return ++g_n.waiting, (const uint32_t *)NULL;
 	uint64_t t0 = rt_monotonic_ns();
 
 	gxz_words(e, g_words);
@@ -149,6 +158,57 @@ static const uint32_t *words(void *owner, uint32_t list_bytes)
 	g_n.recorded_kb += (e->n * GXZ_STRIDE + 1023) >> 10;
 	g_words_peak = g_words_cap > g_words_peak ? g_words_cap : g_words_peak;
 	return g_words;
+}
+
+/*
+ * the entry's vertices as nine host words each, for the caller to write over.
+ * No list of the cache's own comes of it, so nothing is charged or given up
+ */
+uint32_t *gxzone_words(const void *owner, uint32_t *n)
+{
+	const struct GxzEntry *e = (const struct GxzEntry *)owner;
+
+	if (!words_room(e->n))
+		return NULL;
+	gxz_words(e, g_words);
+	*n = e->n;
+	return g_words;
+}
+
+static int (*g_fetch)(uint32_t ea, uint32_t size, uint32_t frame);
+static int g_may_wait, g_waits;
+
+void gxzone_fetch_hook(int (*fetch)(uint32_t ea, uint32_t size, uint32_t frame))
+{
+	g_fetch = fetch;
+}
+
+void gxzone_may_wait(int on)
+{
+	g_may_wait = on;
+	g_waits = 0;
+}
+
+int gxzone_waits(void)
+{
+	return g_waits;
+}
+
+int gxzone_list_waits(const void *owner)
+{
+	const struct GxzEntry *e = (const struct GxzEntry *)owner;
+
+	/* read this frame, or a list outside is about to be used again */
+	if (!g_fetch || e->list || e->built_frame == g_frame ||
+	    (e->outside && g_frame - e->outside < 60))
+		return 0;
+	return g_fetch(e->mem + e->first * GXZ_STRIDE, e->n * GXZ_STRIDE,
+		       g_frame);
+}
+
+void gxzone_drawn_outside(const void *owner)
+{
+	((struct GxzEntry *)(uintptr_t)owner)->outside = g_frame;
 }
 
 static void never(void *owner)
@@ -179,6 +239,19 @@ static const uint32_t *vtx(void *owner, uint32_t *n, int make)
  * (nothing else writes g_nat)
  */
 static int g_nat_full;
+
+static const float *positions(void *owner, uint32_t *n)
+{
+	enum { CAPACITY = 1024 };
+	static float xyz[3 * CAPACITY];
+	const struct GxzEntry *e = owner;
+
+	if (!gxz_positions(e, xyz, CAPACITY))
+		return NULL;
+	*n = e->n;
+	return xyz;
+}
+
 static const struct GfxNative *fill_native(struct GxzEntry *e)
 {
 	g_nat_full = 1;
@@ -193,6 +266,7 @@ static const struct GfxNative *fill_native(struct GxzEntry *e)
 	g_nat.never = never;
 	g_nat.held = held;
 	g_nat.vtx = vtx;
+	g_nat.positions = g_point_positions ? positions : NULL;
 	g_nat.vtx_key = e->hash;
 	g_nat.owner = e;
 	return &g_nat;
@@ -221,6 +295,15 @@ static const struct GfxNative *lookup(uint32_t vb, uint32_t mem, uint32_t size,
 	if (g_paused)
 		return ++g_n.paused, (const struct GfxNative *)NULL;
 	int why = 0;
+	const uint32_t verts = gxz_vertices(prim, count);
+
+	if (g_may_wait && g_fetch && verts && verts <= GXZ_MAX_VERTS &&
+	    ((uint64_t)first + verts) * GXZ_STRIDE <= size &&
+	    !gxz_peek(&g_cache, vb, mem, first, prim, count) &&
+	    g_fetch(mem + first * GXZ_STRIDE, verts * GXZ_STRIDE, g_frame)) {
+		g_waits = 1;
+		return ++g_n.left[GXZ_WAIT], (const struct GfxNative *)NULL;
+	}
 	struct GxzEntry *e = gxz_get(&g_cache, vb, mem, size, first, prim,
 				     count, g_frame, &why);
 	if (!e)
@@ -298,8 +381,10 @@ void gxzone_setup(void)
 #if defined(FFXI_WII)
 	/* gxzone on by default on the Wii, as zone4's ground */
 	g_mode = env_int("FFXI_GX_ZONE", 1);
+	g_point_positions = env_int("FFXI_GX_ZONE_POSITIONS", 1);
 #else
 	g_mode = env_int("FFXI_GX_ZONE", 0);
+	g_point_positions = env_int("FFXI_GX_ZONE_POSITIONS", 0);
 #endif
 	g_dry = env_int("FFXI_GX_ZONE_DRY", 0);
 	g_log = env_int("FFXI_GX_ZONE_LOG", 0);
@@ -314,7 +399,8 @@ void gxzone_setup(void)
 		rt_log("[gxzone] FFXI_GX_ZONE_PACK=1: packed vertices are not made (the device records its own layout's floats)\n");
 	if (!g_mode && !g_dry)
 		return;
-	uint32_t kb = (uint32_t)env_int("FFXI_GX_ZONE_KB", 2048),
+	/* Bastok Mines can use 2550 KB of vertices in one frame. */
+	uint32_t kb = (uint32_t)env_int("FFXI_GX_ZONE_KB", 2688),
 		 build = (uint32_t)env_int("FFXI_GX_ZONE_BUILD_KB", 256);
 	gxz_init(&g_cache, kb << 10, build << 10, release_list);
 	if (!d3d8_add_buffer_watch(watch)) {

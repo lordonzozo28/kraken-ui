@@ -23,6 +23,12 @@
  * The palette skin (FFXI_GX_PALSKIN, on with stage B on the Wii) skins a
  * stage B mesh on GX's matrix palette instead of the CPU.
  *
+ * FFXI_GX_CHARS_FAST (0) skips work the PS2 does not do either, a bit each:
+ * 1 bones put in the view once an actor (gxchars_pose.h), 2 a reflection cube
+ * GX never samples left out of a packet's name, 4 a group's checks held while
+ * nothing but the walk has touched the device (d3d8.h), 8 a mesh's groups given
+ * in one call (gxchars_mesh.h), 16 a hit drawn after another target's draws.
+ *
  * Checks: FFXI_GX_CHARS_DRY=1 compares the game's skinned buffers with ours,
  * FFXI_GX_CHARS_BDRY=1 runs the walk without drawing and compares the device
  * state at each draw, FFXI_GX_PALSKIN_DRY=N checks one mesh draw in N.
@@ -75,11 +81,12 @@ extern const GuestFn rt_orig_mesh_draw;
 #endif
 
 static int g_mode; /* FFXI_GX_CHARS: 0 off, 1 stage A, 2 stage B */
+static uint32_t g_fast; /* FFXI_GX_CHARS_FAST (d3d8.h D3D8_CHARS_*) */
 static int g_bdry; /* FFXI_GX_CHARS_BDRY: stage B's dry check */
 /*
  * the charssil lever (FFXI_GX_CHARS_SIL): the silhouette pass in stage B
  */
-static int g_sil;
+static int g_sil, g_sil_batch;
 static int g_dry; /* FFXI_GX_CHARS_DRY */
 static int g_log; /* FFXI_GX_CHARS_LOG */
 /* FFXI_GX_CHARS_LOG=<frame> above 1: that frame's walk logged */
@@ -293,15 +300,16 @@ static struct G1Acc g_g1w; /* this window */
 static struct G1Acc g_g1u;
 static uint64_t g_g1u_meshes, g_g1u_noprog, g_g1u_norest, g_g1u_envmesh,
 	g_g1u_pairs, g_g1u_envq;
-/* a frame's (actor, slot) hashes: the actor's palette entries */
-static uint64_t g_g1_set[1 << 16];
+/* Only the palette counter needs this 512 KB table of actor and slot pairs. */
+enum { G1_SLOTS = 1 << 16 };
+static uint64_t *g_g1_set;
 static uint32_t g_g1_set_n, g_g1_frame_draws;
 static uint64_t g_g1_since;
 
 static int g1_set_new(uint64_t h)
 {
 	h |= 1; /* (0 is empty) */
-	uint32_t cap = (uint32_t)(ARRAY_SIZE(g_g1_set));
+	uint32_t cap = G1_SLOTS;
 
 	if (g_g1_set_n * 2 > cap)
 		/*
@@ -673,7 +681,7 @@ static void g1_frame(uint64_t now)
 	g_g2_ws_meshes = g_g2_ws_kept = g_g2_ws_unlit = 0;
 	g_g1_frame_draws = 0;
 	if (g_g1_set_n) {
-		memset(g_g1_set, 0, sizeof(g_g1_set));
+		memset(g_g1_set, 0, G1_SLOTS * sizeof(*g_g1_set));
 		g_g1_set_n = 0;
 	}
 	if (!g_g1_since)
@@ -1206,6 +1214,19 @@ void gxchars_setup(int wrapped)
 	g_bdry = env_int("FFXI_GX_CHARS_BDRY", 0);
 	g_g1lvl = env_int("FFXI_GX_G1COUNT", 0);
 	g_g1 = g_g1lvl != 0;
+	if (g_g1 && !g_g1_set) {
+		g_g1_set = calloc(G1_SLOTS, sizeof(*g_g1_set));
+		if (!g_g1_set) {
+			rt_log("[g1count] No room for palette counters\n");
+			g_g1 = 0;
+		}
+	}
+	g_fast = (uint32_t)env_int("FFXI_GX_CHARS_FAST", 0);
+	gxc_pal_fast = (g_fast & D3D8_CHARS_POSE) != 0;
+	if (gxc_pal_fast && !gxc_pose_selftest()) {
+		rt_log("[palskin] the bones' paired singles do not match their models: FFXI_GX_CHARS_FAST bit 1 off\n");
+		gxc_pal_fast = 0;
+	}
 	g_psk = env_int("FFXI_GX_PALSKIN_DRY", 0);
 	if (g_psk < 0)
 		g_psk = 0;
@@ -1228,6 +1249,7 @@ void gxchars_setup(int wrapped)
 #else
 	g_sil = env_int("FFXI_GX_CHARS_SIL", 0) != 0;
 #endif
+	g_sil_batch = env_int("FFXI_GX_SIL_BATCH", 0) != 0;
 #ifndef HAVE_SIL
 	if (g_sil)
 		rt_log("[gxchars] FFXI_GX_CHARS_SIL: this binary has no silhouette code (build %s: no stage B or no chars_b_sil_* addresses in its build.h); the lever does nothing\n",
@@ -1746,20 +1768,22 @@ static void b_light(uint32_t k, uint32_t *w)
 			return;
 	} else
 		return;
-	uint32_t c[26];
-
-	memcpy(c, w, sizeof(c));
-	float d[3] = { u2f_(c[1]), u2f_(c[2]), u2f_(c[3]) };
+	float d[3] = { u2f_(w[1]), u2f_(w[2]), u2f_(w[3]) };
 
 	if (g_wf[0] > 0.0f && d[0] < 0.8f && d[1] < 0.8f && d[2] < 0.8f) {
+		uint32_t c[26];
+
+		memcpy(c, w, sizeof(c));
 		++g_b.windowed;
 		for (int i = 0; i < 3; ++i) {
 			float p = d[i] * g_wf[i];
 
 			c[1 + i] = f2u_(p < 1.0f ? p : 1.0f);
 		}
+		d3d8_host_light(k, c);
+		return;
 	}
-	d3d8_host_light(k, c);
+	d3d8_host_light(k, w);
 }
 
 /*
@@ -1872,10 +1896,9 @@ static int b_order_shows(void)
  * streams and indices again, its DIP and the mirrored half's, End (everything
  * put back: the textures, the env mode's stage 1, TFACTOR). Its draws are
  * unlit, the same arrays and ranges the op's own draw gave. Here the ops of the
- * walk's segments are kept, and once the walk is over Begin runs once, each
- * segment's ops are one group (the segment's list slot: an unlit list beside
- * the lit one), End runs once: a mesh's silhouette is one target switch, not
- * one for each op. The silhouette's draws are all one colour, so their order
+ * walk's segments are kept. Begin and End run once per mesh. The segments
+ * use separate unlit lists unless the palette can draw them together.
+ * The silhouette's draws are all one colour, so their order
  * among themselves does not show unless the stencil is on (interleave then).
  * The game's Begin and End are called themselves (guest_thiscall), their
  * arguments the walk's: the texture records in the guest's own globals (the
@@ -1959,6 +1982,57 @@ static void b_sil_streams(uint32_t vsh, const uint32_t *vb, uint32_t ib)
 	d3d8_host_indices(ib, 0);
 }
 
+/* The shape is one colour: no texture for it. End binds the mesh's again. */
+static void b_sil_bare(void)
+{
+	d3d8_host_texture(0, 0);
+	d3d8_host_texture(1, 0);
+}
+
+static const struct GfxPalSkin *pk_shadow(uint32_t mask);
+
+static int b_sil_batch(const struct GxcProg *pr, struct GfxNative *pass,
+		       int mirror, uint32_t count)
+{
+	struct GfxNative grp = pass[0];
+	uint32_t halves = mirror ? 2 : 1;
+	uint32_t mask = 0, ops = 0, idx = 0;
+	uint32_t lit = 1, blend = 1;
+
+	if (!grp.pal || count < 2 || pr->nsegs > 32)
+		return 0;
+	d3d8_get_render_state(137, &lit);
+	d3d8_get_render_state(27, &blend);
+	if (lit || (mirror && blend))
+		return 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		const struct SilSeg *sg = &g_sil_segs[i];
+
+		if (sg->seg >= pr->nsegs || sg->off != ops ||
+		    (i && sg->seg <= g_sil_segs[i - 1].seg))
+			return 0;
+		mask |= 1u << sg->seg;
+		ops += sg->nops;
+		idx += sg->idx;
+	}
+	grp.pal = pk_shadow(mask);
+	if (!grp.pal)
+		return 0;
+	grp.nops = ops;
+	grp.ops = g_sil_ops;
+	grp.idx = pr->idx;
+	grp.half = mirror ? &pass[1] : NULL;
+	grp.list = NULL;
+	grp.pal_seg = 0;
+	grp.interleave = 0;
+	grp.resend = 1;
+	if (!d3d8_native_group(&grp, ops * halves, idx * halves))
+		++g_b.refused;
+	++g_b.sil_groups;
+	g_b.sil_ops += ops;
+	return 1;
+}
+
 /*
  * the whole pass at the walk's end (rec 0: groups to the back end; 2, the dry
  * check's: each draw recorded, nothing drawn)
@@ -1970,11 +2044,15 @@ static void b_sil_run(const struct GxcProg *pr, uint32_t model, uint32_t vsh,
 {
 	if (!b_sil_begin(model, o, tf))
 		return;
+	if (!rec)
+		b_sil_bare();
 	b_sil_streams(vsh, vb, ib);
 	const uint32_t halves = mirror ? 2u : 1u;
 	uint32_t st = 0;
 
 	d3d8_get_render_state(52, &st);
+	if (g_sil_batch && !rec && !st && b_sil_batch(pr, pass, mirror, nsegs))
+		goto done;
 	for (uint32_t k = 0; k < nsegs; ++k) {
 		const struct SilSeg *sg = &g_sil_segs[k];
 
@@ -2021,6 +2099,7 @@ static void b_sil_run(const struct GxcProg *pr, uint32_t model, uint32_t vsh,
 		++g_b.sil_groups;
 		g_b.sil_ops += sg->nops;
 	}
+done:
 	if (mirror) {
 		/* the game's silhouette leaves the mirrored half's */
 		d3d8_host_stream(0, vb[3], 12);
@@ -2029,6 +2108,36 @@ static void b_sil_run(const struct GxcProg *pr, uint32_t model, uint32_t vsh,
 	b_sil_end(model, envmode);
 }
 #endif
+
+static uint32_t b_actor_lights(struct BOut *o, float f)
+{
+	for (uint32_t k = 0; k < 4; ++k) {
+		const uint32_t L = FFXI_SCENE_ACTOR_LIGHTS + 0x68u * k;
+
+		if (!rd32(L))
+			continue;
+		for (uint32_t w = 0; w < 26; ++w)
+			o->light[w] = rd32(L + 4 * w);
+		for (uint32_t c = 1; c <= 3; ++c)
+			o->light[c] = f2u_(f * u2f_(o->light[c]));
+		o->light_set = 1;
+		b_light(k, o->light);
+	}
+	uint32_t amb = 0;
+
+	for (uint32_t c = 0; c < 3; ++c) {
+		uint32_t v = ftol32((double)rd8(FFXI_SCENE_ACTOR_AMBIENT + c) *
+				    (double)f);
+		amb |= (v > 0xff ? 0xffu : v) << (8 * c);
+	}
+	amb |= (uint32_t)rd8(FFXI_SCENE_ACTOR_AMBIENT + 3) << 24;
+	d3d8_host_rs(139, amb);
+	return amb;
+}
+
+/* the mesh's shape is noted for a pass of its own (gxchars_shape.h) */
+static int g_shape_taken;
+#include "gxchars_mesh.h"
 
 /*
  * The walk. rec 0: drawn (groups given to the back end), the guest's state
@@ -2043,6 +2152,9 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 		   struct BOut *o)
 {
 	struct GxcProg *pr = m->prog;
+	uint32_t factor = 0, amb = 0;
+	int lit = 0;
+
 	const uint32_t dev = rd32(FFXI_SCENE_DEV), envcfg = rd8(dev + 0x921),
 		       tint = rd32(FFXI_SCENE_TINT);
 	const int clog = !rec &&
@@ -2063,6 +2175,25 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 		wr32(FFXI_CHARS_B_SKIN_DESC, desc);
 		wr32(FFXI_CHARS_B_SKIN_WEIGHTED, desc + 4u * rd16(counts));
 	}
+	b_hide_set(model, rd8(res + 0x33));
+	uint32_t skip = 0; /* the groups b_mesh drew */
+	int how = 0, mesh_dry = 0;
+
+	if ((g_fast & D3D8_CHARS_MESH) && !rec && !clog) {
+		int whole = 0;
+
+		how = d3d8_chars_mesh_begin();
+		mesh_dry = how == 2 && b_mesh_dry_start();
+		if (how)
+			skip = b_mesh(pr, model, vbuf, pass, mirror, o, &whole);
+		if (mesh_dry)
+			b_mesh_dry_back(o, whole);
+		else if (whole && how == 1)
+			return;
+		if (how == 2)
+			skip = 0;
+		memset(o, 0, sizeof(*o));
+	}
 	/* the mesh's state (1002de5c) */
 	uint32_t tf = b_tfactor(rd32(FFXI_CHARS_B_COLOR), tint);
 
@@ -2075,7 +2206,6 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 		d3d8_host_tss(1, 6, 3);
 	d3d8_host_tss(1, 0x18, 0);
 	d3d8_host_tss(1, 0xb, 0);
-	b_hide_set(model, rd8(res + 0x33));
 	/* the stream */
 	const uint32_t ib = rd32(vbuf + 0x40), vsh = rd32(vbuf + 0x64),
 		       vb[5] = { rd32(vbuf + 0x44), rd32(vbuf + 0x48),
@@ -2089,13 +2219,13 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 	int fresh = 1;
 	struct GfxNativeOp *const ops =
 		g_b_ops; /* (b_why sized it: pr->maxops) */
-	uint32_t nops = 0, seg = ~0u, seg_idx = 0;
+	uint32_t nops = 0, seg = ~0u, seg_idx = 0, seg_top = 0;
 #ifdef HAVE_SIL
 	/*
 	 * the silhouette pass (the lever; b_why made room for it): the
 	 * segments' ops kept for the end of the walk
 	 */
-	const int sil = g_sil && b_sil_gate(model);
+	const int sil = g_sil && !g_shape_taken && b_sil_gate(model);
 	uint32_t nsil = 0, nsilops = 0, envmode = 0;
 	int sil_any = 0;
 #endif
@@ -2118,6 +2248,10 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 				grp.interleave = (uint8_t)b_order_shows();
 				grp.pal_seg = seg;
 				grp.resend = (uint8_t)fresh;
+				if (g_fast & D3D8_CHARS_HOLD) {
+					grp.idx_all = seg_idx;
+					grp.idx_top = seg_top;
+				}
 				const uint32_t halves = mirror ? 2u : 1u;
 
 				if (clog)
@@ -2129,9 +2263,11 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 				 */
 				const uint64_t tg0 =
 					g_cpkc.on ? rt_monotonic_ns() : 0;
-				if (!d3d8_chars_group(&grp, nops * halves,
-						      seg_idx * halves,
-						      &pr->segs[seg].cpkt))
+				if (skip)
+					--skip;
+				else if (!d3d8_chars_group(&grp, nops * halves,
+							   seg_idx * halves,
+							   &pr->segs[seg].cpkt))
 					++g_b.refused;
 				if (tg0)
 					g_cpkc.group_ns +=
@@ -2143,6 +2279,13 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 			}
 #ifdef HAVE_SIL
 			if (sil && rec != 1) {
+				/*
+				 * The game's shadow pass clears stage 1 when
+				 * this mesh has no reflection texture. Keep
+				 * the next group from inheriting one.
+				 */
+				if (!o->tex1)
+					d3d8_host_texture(1, 0);
 				if (nsil < g_sil_cap_segs &&
 				    nsilops + nops <= g_sil_cap_ops) {
 					struct SilSeg *sg = &g_sil_segs[nsil++];
@@ -2157,6 +2300,7 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 #endif
 			nops = 0;
 			seg_idx = 0;
+			seg_top = 0;
 		}
 		if (!s)
 			break;
@@ -2173,31 +2317,12 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 			hidden = rd8(model + 0xa8 + cls) != 0;
 			const float f = rdf32(r + 0x10);
 
-			for (uint32_t k = 0; k < 4; ++k) {
-				const uint32_t L =
-					FFXI_SCENE_ACTOR_LIGHTS + 0x68u * k;
-				if (!rd32(L))
-					continue;
-				for (uint32_t w = 0; w < 26; ++w)
-					o->light[w] = rd32(L + 4 * w);
-				for (uint32_t c = 1; c <= 3; ++c)
-					o->light[c] =
-						f2u_(f * u2f_(o->light[c]));
-				o->light_set = 1;
-				b_light(k, o->light);
+			/* The actor's lights stay fixed within this walk. */
+			if (!lit || factor != f2u_(f)) {
+				amb = b_actor_lights(o, f);
+				factor = f2u_(f);
+				lit = 1;
 			}
-			uint32_t amb = 0;
-
-			for (uint32_t c = 0; c < 3; ++c) {
-				uint32_t v = ftol32(
-					(double)rd8(FFXI_SCENE_ACTOR_AMBIENT +
-						    c) *
-					(double)f);
-				amb |= (v > 0xff ? 0xffu : v) << (8 * c);
-			}
-			amb |= (uint32_t)rd8(FFXI_SCENE_ACTOR_AMBIENT + 3)
-			       << 24;
-			d3d8_host_rs(139, amb);
 			const uint32_t envp = rd32(FFXI_SCENE_ENV_TEX);
 			const char *envpath = "none";
 #ifdef HAVE_SIL
@@ -2296,6 +2421,7 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 					(uint32_t[]){ p + 2, res });
 				wr8(p, rd8(p) | 1);
 				wr32(p + 2, t);
+				lit = 0;
 			}
 			const uint32_t t = rd32(p + 2);
 
@@ -2321,24 +2447,30 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 
 		if (!hidden) {
 			/*
-			 * (each as the game's: the shader, streams 0-2 (3
-			 * cleared in its cache alone), the indices; then the
-			 * mirrored half's streams 0 and 1)
+			 * A group reads its own arrays. Only the recorder
+			 * sees the streams between the two halves.
 			 */
-			o->vs = vsh;
-			if (vsh)
-				d3d8_host_vs(vsh);
-			const uint32_t strides[4] = { 12, 12, 8, 0 };
+			if (rec || !nops) {
+				o->vs = vsh;
+				if (vsh)
+					d3d8_host_vs(vsh);
+				for (uint32_t k = 0; k < 3; ++k) {
+					uint32_t stride = k == 2 ? 8 : 12;
 
-			for (uint32_t k = 0; k < 4; ++k) {
-				o->streams[k] = k < 3 ? vb[k] : 0,
-				o->strides[k] = strides[k];
-				if (o->streams[k])
-					d3d8_host_stream(k, o->streams[k],
-							 strides[k]);
+					o->streams[k] = vb[k];
+					o->strides[k] = stride;
+					if (!rec && mirror && k < 2 &&
+					    vb[k + 3])
+						continue;
+					if (vb[k])
+						d3d8_host_stream(k, vb[k],
+								 stride);
+				}
+				o->streams[3] = 0;
+				o->strides[3] = 0;
+				o->streams_set = 1;
+				d3d8_host_indices(ib, 0);
 			}
-			o->streams_set = 1;
-			d3d8_host_indices(ib, 0);
 			if (rec)
 				rec_dip(s->prim, s->first, n);
 			o->prims += n;
@@ -2346,9 +2478,9 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 			if (mirror) {
 				o->streams[0] = vb[3];
 				o->streams[1] = vb[4];
-				if (vb[3])
+				if (vb[3] && (rec || !nops))
 					d3d8_host_stream(0, vb[3], 12);
-				if (vb[4])
+				if (vb[4] && (rec || !nops))
 					d3d8_host_stream(1, vb[4], 12);
 				if (rec)
 					rec_dip(s->prim, s->first, n);
@@ -2388,6 +2520,7 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 			ops[nops].count = s->count;
 			ops[nops].lo = s->lo;
 			ops[nops].hi = s->hi;
+			seg_top = s->hi > seg_top ? s->hi : seg_top;
 			++nops;
 			seg_idx += s->count;
 		}
@@ -2405,6 +2538,10 @@ counted:
 			  envmode, nsil);
 	}
 #endif
+	if (mesh_dry)
+		b_mesh_dry_end(o);
+	else if (how == 2)
+		d3d8_chars_mesh_end(NULL);
 }
 
 /* the walk's guest writes, as the game's draw leaves them */
@@ -2434,15 +2571,16 @@ static void b_out(const struct BOut *o, Guest *g, uint32_t model)
 
 /*
  * why the mesh is left to stage A (B_WHY), -1 none: its program made (or made
- * again) here
+ * again) here. glow: the shine is drawn apart (gxchars_shine.h).
  */
-static int b_why(struct GxcMesh *m, uint32_t res, uint32_t model, uint32_t vbuf)
+static int b_why(struct GxcMesh *m, uint32_t res, uint32_t model, uint32_t vbuf,
+		 int glow)
 {
 	const uint32_t dev = rd32(FFXI_SCENE_DEV);
 
 	if (!dev)
 		return 7;
-	if (rd8(FFXI_SCENE_SHINE) && rd32(FFXI_CHARS_B_SHINE_TEX))
+	if (!glow && rd8(FFXI_SCENE_SHINE) && rd32(FFXI_CHARS_B_SHINE_TEX))
 		return 1;
 	if (rd8(FFXI_CHARS_B_PROJECT))
 		return 2;
@@ -2795,12 +2933,23 @@ static void b_dry(Guest *g, struct GxcMesh *m, uint32_t res, uint32_t model,
  * for a group the palette does not draw, for the CPU path's arrays (made then:
  * the rest of the mesh's groups take them too). Taken when stage B walks the
  * mesh, the lever is on, no point light is among the actor's four, the fading
- * actor's rectangle is not followed, the order does not show, no material of
- * its stream takes the environment or reflection map (dev+0x921 1), the mesh's
+ * actor's rectangle is not followed, the order does not show, its materials
+ * need no environment map or sampled reflection texture, the mesh's
  * skeleton is the one its data was built with, and its data is built (the rest
  * pose binding every weighted vertex within FFXI_GX_PALSKIN_GAP; the build
  * budget FFXI_GX_PALSKIN_BUILD a frame, the MEM2 floor, the cap
  * FFXI_GX_PALSKIN_KB with the least recently drawn given up past it).
+ *
+ * A point light and the fading rectangle need the posed mesh's box. It comes
+ * from a box a bone (gxc_bone_boxes), so those meshes stay on the palette too,
+ * as on the PS2 (FFXI_GX_PALSKIN_BOX=0: the CPU skins them).
+ *
+ * A large mesh (FFXI_GX_PALSKIN_BIG vertices, 1024; 0 none) has its exact box,
+ * kept while its bones stay the same. Its data ignores the MEM2 floor and has a
+ * cap of its own (FFXI_GX_PALSKIN_BIG_KB, 1024): the CPU's arrays for one are
+ * 100 KB or more a frame, a few frames held, and Christmas trees alone can run
+ * the Wii out of memory.
+ *
  * FFXI_GX_PALSKIN_DRY=N with the lever armed: one mesh draw in N has its blocks
  * checked as GX reads them against the CPU path's skin times the draw's own
  * matrices (gxc_pal_dry_blocks).
@@ -2811,6 +2960,8 @@ enum {
 	PK_REST_MAX = 32,
 	/* the (P, N) a mesh draw composes for: the walk's, the silhouette's */
 	PK_SETS = 4,
+	/* the poses a large mesh keeps boxes for: its actors in one frame */
+	PK_POSES = 8,
 };
 enum {
 	PKW_LEVER = 0,
@@ -2836,7 +2987,14 @@ struct PkRest {
 	uint32_t sk2, hash, refs, used;
 	struct GxcPalRest *r;
 };
+struct PkShadow {
+	uint8_t *list;
+	uint32_t mask, shape, bytes, prims, refs;
+};
+
 struct PkMesh {
+	/* the shadow's shape, the spells' glow (gxchars_shine.h) */
+	struct PkShadow shadow, shine;
 	struct GxcMesh *m;
 	struct GxcPal *pal; /* NULL: a refused build (why, at refused) */
 	struct PkRest *rest;
@@ -2845,14 +3003,27 @@ struct PkMesh {
 	uint32_t sk2, hash; /* the skeleton and its rest records' hash */
 	uint32_t last, freed, refused;
 	uint8_t mirror, why;
+	uint8_t big; /* a large mesh: counted in g_pk_big too */
+	/* the posed boxes of the last poses drawn (pk_boxes) */
+	struct {
+		uint64_t bones; /* their hash, 0 none */
+		float box[2][6];
+	} pose[PK_POSES];
+	uint32_t pose_at;
+	struct GxcBoneBoxes *bb; /* made when first needed (pk_bb_get) */
+	uint8_t bb_none; /* it cannot be had */
 	/* the held ones, the most recently drawn first; or the grave */
 	struct PkMesh *prev, *next;
 	struct GfxPalSkin gp;
 };
 
-static int g_pk_on, g_pk_log;
-static uint32_t g_pk_cap = 640u << 10, g_pk_build_max = 8, g_pk_builds;
+static int g_pk_on, g_pk_log, g_pk_cube;
+static uint32_t g_pk_cap = 640u << 10, g_pk_build_max = 8, g_pk_builds,
+		g_pk_shines;
 static float g_pk_gap = 1e-4f;
+/* large meshes: their least vertices (0 none), their data's bytes and cap */
+static uint32_t g_pk_big_verts = 1024, g_pk_big, g_pk_big_cap = 1024u << 10;
+static int g_pk_box = 1; /* FFXI_GX_PALSKIN_BOX */
 static struct PkRest *g_pk_rest;
 static float *g_pk_rest_tmp;
 static struct PkMesh *g_pk_head, *g_pk_tail, *g_pk_grave;
@@ -2862,7 +3033,8 @@ static struct GxcPalDry g_pk_dry;
 static uint64_t g_pk_since;
 static struct {
 	uint64_t draws, halves, taken, why[PKW_COUNT], built, built_bytes,
-		evicted, freed, stale, mixed, skinned, dropped;
+		evicted, freed, stale, mixed, skinned, dropped, big, boxes,
+		boxed;
 	uint64_t sets, blocks, block_bytes, entries, compose_ns, shapes_made,
 		dry_draws;
 	struct GfxPalStats
@@ -2886,6 +3058,11 @@ static struct {
 	} set[PK_SETS];
 	/* (the first set's blocks, taken before the walk: pk_walk) */
 	float *pre[2];
+	/* the same pose's blocks under another matrix, for an unlit draw */
+	const float *from[2];
+	float from_p[12];
+	/* and with normals, from_z -1: their third row is negated (the glow) */
+	float from_n[9], from_z;
 } g_pd;
 
 /*
@@ -2942,6 +3119,39 @@ static struct PkRest *pk_rest(uint32_t sk2, uint32_t hash)
 	return fr;
 }
 
+/*
+ * MEM2 too low for a small mesh's data. It holds a few KB, less than the
+ * arrays the CPU's way takes past its ring, so it may go lower than the other
+ * caches' floor.
+ */
+#define PK_FLOOR_KB 256u
+static int pk_room_low(void)
+{
+	return gxroom_low() && gxroom_unclaimed_kb() < PK_FLOOR_KB;
+}
+
+static int pk_large(const struct GxcMesh *m)
+{
+	return g_pk_big_verts && m->total >= g_pk_big_verts;
+}
+
+/* a mesh's data grown or given up, by bytes */
+static void pk_count(const struct PkMesh *pm, int32_t bytes)
+{
+	g_pk_held += (uint32_t)bytes;
+	if (pm->big)
+		g_pk_big += (uint32_t)bytes;
+	if (g_pk_held > g_pk_held_max)
+		g_pk_held_max = g_pk_held;
+}
+
+/* whether bytes more fit the cap of the mesh's kind */
+static int pk_fits(const struct PkMesh *pm, uint32_t bytes)
+{
+	return pm->big ? g_pk_big + bytes <= g_pk_big_cap :
+			 g_pk_held - g_pk_big + bytes <= g_pk_cap;
+}
+
 static void pk_unlink(struct PkMesh *pm)
 {
 	if (pm->prev)
@@ -2972,6 +3182,9 @@ static void pk_free(struct PkMesh *pm)
 {
 	if (pm->rest && pm->rest->refs)
 		--pm->rest->refs;
+	gxc_free32(pm->shadow.list);
+	gxc_free32(pm->shine.list);
+	free(pm->bb);
 	gxc_pal_free(pm->pal);
 	free(pm);
 }
@@ -2984,7 +3197,7 @@ static void pk_palx_free(void *palx)
 	struct PkMesh *pm = (struct PkMesh *)palx;
 
 	if (pm->pal)
-		g_pk_held -= pm->pal->bytes;
+		pk_count(pm, -(int32_t)pm->pal->bytes);
 	pk_unlink(pm);
 	++g_pk.freed;
 	pk_free(pm);
@@ -3002,7 +3215,7 @@ static void pk_drop(struct GxcMesh *m)
 		return;
 	m->palx = NULL;
 	if (pm->pal)
-		g_pk_held -= pm->pal->bytes;
+		pk_count(pm, -(int32_t)pm->pal->bytes);
 	pk_unlink(pm);
 	pm->freed = g_frame;
 	pm->next = g_pk_grave;
@@ -3019,7 +3232,7 @@ static void pk_frame(void)
 		else
 			pp = &pm->next;
 	}
-	g_pk_builds = 0;
+	g_pk_builds = g_pk_shines = 0;
 }
 
 static void pk_written(const void *p, uint32_t bytes)
@@ -3036,10 +3249,20 @@ static int pk_blocks(void *owner, const float P[12], const float N[9], int lit,
 		     const float *out[2]);
 static int pk_skin(void *owner, struct GfxNative *h0, struct GfxNative *h1);
 
-/*
- * whether a material record of the mesh's stream takes the environment or the
- * reflection's map now (b_walk's tests)
- */
+/* The Wii backend only binds 2D textures at the reflection stage. */
+static int pk_unused_cube(void)
+{
+	if (!g_pk_cube)
+		return 0;
+	uint32_t t = rd32(FFXI_CHARS_B_REFLECT_TEX);
+
+	if (!t)
+		return 0;
+	uint32_t iface = rd32(t + 0x40);
+
+	return d3d8_host_plain_cube(iface ? iface : rd32(t + 0x44));
+}
+
 static int pk_env(const struct GxcProg *pr)
 {
 	const uint32_t dev = rd32(FFXI_SCENE_DEV),
@@ -3053,7 +3276,7 @@ static int pk_env(const struct GxcProg *pr)
 			const uint32_t r = pr->steps[i].at + 2;
 
 			if ((rd16(r + 0xe) && envmap) ||
-			    !(rdf32(r + 0x28) == 0.0f))
+			    (rdf32(r + 0x28) != 0.0f && !pk_unused_cube()))
 				return 1;
 		}
 	return 0;
@@ -3074,7 +3297,7 @@ static int pk_build(struct GxcMesh *m, int mirror, uint32_t sk2, uint32_t hash)
 	}
 	if (g_pk_builds >= g_pk_build_max)
 		return PKW_BUDGET;
-	if (gxroom_low())
+	if (!pk_large(m) && pk_room_low())
 		return PKW_ROOM;
 	++g_pk_builds;
 	pm = (struct PkMesh *)calloc(1, sizeof(*pm));
@@ -3082,6 +3305,7 @@ static int pk_build(struct GxcMesh *m, int mirror, uint32_t sk2, uint32_t hash)
 		return PKW_BUILD;
 	pm->m = m, pm->serial = m->prog->serial, pm->mirror = (uint8_t)mirror,
 	pm->sk2 = sk2, pm->hash = hash, pm->refused = g_frame;
+	pm->big = (uint8_t)pk_large(m);
 	m->palx = pm;
 	pm->rest = m->nw ? pk_rest(sk2, hash) : NULL;
 	if (m->nw && !pm->rest)
@@ -3094,15 +3318,19 @@ static int pk_build(struct GxcMesh *m, int mirror, uint32_t sk2, uint32_t hash)
 					   rc == GXC_PAL_NOREST ? PKW_NOREST :
 								  PKW_BUILD);
 	/*
-	 * the cap: the least recently drawn given up for it (not those of this
-	 * frame, which GX may read now)
+	 * the cap: the least recently drawn of its kind given up for it (not
+	 * those of this frame, which GX may read now)
 	 */
-	while (g_pk_held + pm->pal->bytes > g_pk_cap && g_pk_tail &&
-	       g_pk_tail->last != g_frame) {
+	for (struct PkMesh *old = g_pk_tail, *up;
+	     old && old->last != g_frame && !pk_fits(pm, pm->pal->bytes);
+	     old = up) {
+		up = old->prev;
+		if (old->big != pm->big)
+			continue;
 		++g_pk.evicted;
-		pk_drop(g_pk_tail->m);
+		pk_drop(old->m);
 	}
-	if (g_pk_held + pm->pal->bytes > g_pk_cap) {
+	if (!pk_fits(pm, pm->pal->bytes)) {
 		gxc_pal_free(pm->pal);
 		pm->pal = NULL;
 		return pm->why = PKW_CAP;
@@ -3114,9 +3342,12 @@ static int pk_build(struct GxcMesh *m, int mirror, uint32_t sk2, uint32_t hash)
 	for (uint32_t k = 0; k < p->nsegs; ++k)
 		pk_written(p->seg[k].list[GXC_PAL_SHAPE_LIT],
 			   p->seg[k].bytes[GXC_PAL_SHAPE_LIT]);
-	g_pk_held += p->bytes, g_pk_held_max = g_pk_held > g_pk_held_max ?
-						       g_pk_held :
-						       g_pk_held_max;
+	pk_count(pm, (int32_t)p->bytes);
+	if (pm->big)
+		rt_log("[palskin] a large mesh of %u vertices on the palette: %u KB, %u KB of %u held by large ones\n",
+		       (unsigned int)m->total, (unsigned int)(p->bytes >> 10),
+		       (unsigned int)(g_pk_big >> 10),
+		       (unsigned int)(g_pk_big_cap >> 10));
 	++g_pk.built;
 	g_pk.built_bytes += p->bytes;
 	pm->gp.pos = (const uint32_t *)(const void *)p->pos,
@@ -3127,23 +3358,35 @@ static int pk_build(struct GxcMesh *m, int mirror, uint32_t sk2, uint32_t hash)
 	return -1;
 }
 
+/* whether the mesh has its bones' boxes, made now if not tried yet */
+static int pk_bb_get(struct PkMesh *pm)
+{
+	if (!pm->bb && !pm->bb_none) {
+		pm->bb = gxc_bone_boxes(pm->m, pm->mirror);
+		pm->bb_none = !pm->bb;
+	}
+	return pm->bb != NULL;
+}
+
 /*
  * why the mesh is not drawn by the palette at this draw (PKW_*), -1 it is (its
- * data built)
+ * data built). *boxed 1: its groups need its posed box.
  */
-static int pk_why(Guest *g, struct GxcMesh *m, uint32_t model, int mirror)
+static int pk_why(Guest *g, struct GxcMesh *m, uint32_t model, int mirror,
+		  int *boxed)
 {
+	int need = -1; /* what needs the box */
+
+	*boxed = 0;
 	if (!g_pk_on)
 		return PKW_LEVER;
 	for (uint32_t k = 0; k < 4; ++k)
 		if (rd32(FFXI_SCENE_ACTOR_LIGHTS + 0x68u * k) == 1)
-			/*
-			 * (a point light: its choice reads the arrays' box,
-			 * b_light's type 1)
-			 */
-			return PKW_POINT;
-	if (d3d8_native_needs_box())
-		return PKW_FADE;
+			need = PKW_POINT;
+	if (need < 0 && d3d8_native_needs_box())
+		need = PKW_FADE;
+	if (need >= 0 && !g_pk_box && !pk_large(m))
+		return need;
 	if (b_order_shows())
 		return PKW_ORDER;
 	if (pk_env(m->prog))
@@ -3165,8 +3408,166 @@ static int pk_why(Guest *g, struct GxcMesh *m, uint32_t model, int mirror)
 		 * was built with, exact for its columns)
 		 */
 		return PKW_SKEL;
+	if (need >= 0 && !pm->big && !pk_bb_get(pm))
+		return need;
+	*boxed = need >= 0;
 	return -1;
 }
+
+#ifdef HAVE_SIL
+static const void *pk_shadow_list(void *owner, uint32_t seg, uint32_t shape,
+				  uint32_t *bytes, uint32_t *prims,
+				  uint32_t *refs)
+{
+	const struct PkMesh *pm = g_pd.pm;
+
+	(void)owner;
+	if (!pm || seg || pm->shadow.shape != shape || !pm->shadow.list)
+		return NULL;
+	const struct PkShadow *sh = &pm->shadow;
+
+	*bytes = sh->bytes;
+	*prims = sh->prims;
+	*refs = sh->refs;
+	return sh->list;
+}
+
+/*
+ * Each list starts with its own matrix loads and ends with GX padding.
+ * A complete run can share the mesh's arrays and one draw setup.
+ * Keep the bytes with the mesh until GX retires it.
+ */
+static int pk_join(struct PkMesh *pm, struct PkShadow *to, uint32_t shape,
+		   uint32_t mask)
+{
+	struct GxcPal *p = pm->pal;
+	struct PkShadow sh = { .mask = mask, .shape = shape };
+	uint32_t offset = 0;
+
+	for (uint32_t i = 0; i < p->nsegs; ++i) {
+		const struct GxcPalSeg *sg = &p->seg[i];
+		uint32_t n = sg->bytes[sh.shape];
+
+		if (!(mask & (1u << i)))
+			continue;
+		if (!sg->list[sh.shape] || !n || (n & 31) ||
+		    n > (128u << 10) - sh.bytes)
+			return 0;
+		sh.bytes += n;
+		sh.prims += sg->nprim;
+		sh.refs += sg->nref;
+	}
+	if (!pk_fits(pm, sh.bytes) || (!pm->big && pk_room_low()))
+		return 0;
+	sh.list = gxc_alloc32(sh.bytes + 32);
+	if (!sh.list)
+		return 0;
+	for (uint32_t i = 0; i < p->nsegs; ++i) {
+		const struct GxcPalSeg *sg = &p->seg[i];
+
+		if (!(mask & (1u << i)))
+			continue;
+		memcpy(sh.list + offset, sg->list[sh.shape],
+		       sg->bytes[sh.shape]);
+		offset += sg->bytes[sh.shape];
+	}
+	memset(sh.list + offset, 0, 32);
+	pk_written(sh.list, sh.bytes);
+	*to = sh;
+	p->bytes += sh.bytes;
+	pk_count(pm, (int32_t)sh.bytes);
+	return 1;
+}
+
+/* The first draw builds a list for each segment. */
+static int pk_join_shadow(struct PkMesh *pm, uint32_t mask)
+{
+	return pk_join(pm, &pm->shadow, GXC_PAL_SHAPE_UNLIT, mask);
+}
+
+/*
+ * The glow's list, 8 a frame at most. The segments it shows may change with
+ * what the character wears: the mesh's data is then made anew.
+ */
+static int pk_make_shine(struct GxcMesh *m, struct PkMesh *pm, uint32_t mask)
+{
+	struct GxcPal *p = pm->pal;
+	int ok;
+
+	if (pm->shine.list) {
+		if (pm->shine.mask == mask)
+			return 1;
+		pk_drop(m);
+		return 0;
+	}
+	if (g_pk_shines >= g_pk_build_max || (!pm->big && pk_room_low()))
+		return 0;
+	g_pk_shines++;
+	ok = gxc_pal_add_shape(p, m, m->prog, GXC_PAL_SHAPE_ENV) &&
+	     pk_join(pm, &pm->shine, GXC_PAL_SHAPE_ENV, mask);
+	(void)gxc_pal_drop_shape(p, GXC_PAL_SHAPE_ENV);
+	return ok;
+}
+
+static const void *pk_shine_list(void *owner, uint32_t seg, uint32_t shape,
+				 uint32_t *bytes, uint32_t *prims,
+				 uint32_t *refs)
+{
+	const struct PkShadow *sh = &g_pd.pm->shine;
+
+	(void)owner;
+	if (seg || shape != GXC_PAL_SHAPE_ENV)
+		return NULL;
+	*bytes = sh->bytes;
+	*prims = sh->prims;
+	*refs = sh->refs;
+	return sh->list;
+}
+
+/*
+ * The joined list from nothing: its segments made only to be joined, so that a
+ * mesh holds one more list for its shape, not two.
+ */
+static int pk_make_shadow(struct PkMesh *pm, uint32_t mask)
+{
+	struct GxcPal *p = pm->pal;
+	const uint32_t before = p->bytes;
+
+	for (uint32_t i = 0; i < p->nsegs; ++i)
+		if (p->seg[i].list[GXC_PAL_SHAPE_UNLIT])
+			return pk_join_shadow(pm, mask);
+	if ((!pm->big && pk_room_low()) ||
+	    !gxc_pal_add_shape(p, g_pd.m, g_pd.m->prog, GXC_PAL_SHAPE_UNLIT))
+		return 0;
+	++g_pk.shapes_made;
+	if (pk_join_shadow(pm, mask)) {
+		(void)gxc_pal_drop_shape(p, GXC_PAL_SHAPE_UNLIT);
+		return 1;
+	}
+	pk_count(pm, (int32_t)(p->bytes - before));
+	for (uint32_t i = 0; i < p->nsegs; ++i)
+		pk_written(p->seg[i].list[GXC_PAL_SHAPE_UNLIT],
+			   p->seg[i].bytes[GXC_PAL_SHAPE_UNLIT]);
+	return 0;
+}
+
+static const struct GfxPalSkin *pk_shadow(uint32_t mask)
+{
+	static struct GfxPalSkin pass;
+	struct PkMesh *pm = g_pd.pm;
+
+	if (!pm || !pm->pal || !mask || pm->pal->nsegs > 32 ||
+	    (pm->pal->nsegs < 32 && (mask >> pm->pal->nsegs)))
+		return NULL;
+	if (!pm->shadow.list && !pk_make_shadow(pm, mask))
+		return NULL;
+	if (pm->shadow.mask != mask)
+		return NULL;
+	pass = pm->gp;
+	pass.list = pk_shadow_list;
+	return &pass;
+}
+#endif
 
 static const void *pk_list(void *owner, uint32_t seg, uint32_t shape,
 			   uint32_t *bytes, uint32_t *prims, uint32_t *refs)
@@ -3195,10 +3596,7 @@ static const void *pk_list(void *owner, uint32_t seg, uint32_t shape,
 
 		if (!gxc_pal_add_shape(p, m, m->prog, (int)shape))
 			return NULL;
-		g_pk_held += p->bytes - before,
-			g_pk_held_max = g_pk_held > g_pk_held_max ?
-						g_pk_held :
-						g_pk_held_max;
+		pk_count(pm, (int32_t)(p->bytes - before));
 		for (uint32_t k = 0; k < p->nsegs; ++k)
 			pk_written(p->seg[k].list[shape],
 				   p->seg[k].bytes[shape]);
@@ -3209,6 +3607,61 @@ static const void *pk_list(void *owner, uint32_t seg, uint32_t shape,
 	*bytes = p->seg[seg].bytes[shape], *prims = p->seg[seg].nprim,
 	*refs = p->seg[seg].nref;
 	return p->seg[seg].list[shape];
+}
+
+/* D, with which D A = P (three rows of four each, the fourth 0 0 0 1) */
+static int pk_step(float D[12], const float P[12], const float A[12])
+{
+	const float *a = A;
+	const float c0 = a[5] * a[10] - a[6] * a[9],
+		    c1 = a[6] * a[8] - a[4] * a[10],
+		    c2 = a[4] * a[9] - a[5] * a[8];
+	const float det = a[0] * c0 + a[1] * c1 + a[2] * c2;
+
+	if (!(fabsf(det) > 1e-12f))
+		return 0;
+	const float inv[9] = { c0 / det,
+			       (a[2] * a[9] - a[1] * a[10]) / det,
+			       (a[1] * a[6] - a[2] * a[5]) / det,
+			       c1 / det,
+			       (a[0] * a[10] - a[2] * a[8]) / det,
+			       (a[2] * a[4] - a[0] * a[6]) / det,
+			       c2 / det,
+			       (a[1] * a[8] - a[0] * a[9]) / det,
+			       (a[0] * a[5] - a[1] * a[4]) / det };
+
+	for (int r = 0; r < 3; ++r) {
+		float t = P[4 * r + 3];
+
+		for (int c = 0; c < 3; ++c) {
+			D[4 * r + c] = P[4 * r] * inv[c] +
+				       P[4 * r + 1] * inv[3 + c] +
+				       P[4 * r + 2] * inv[6 + c];
+			t -= D[4 * r + c] * a[4 * c + 3];
+		}
+		D[4 * r + 3] = t;
+	}
+	return 1;
+}
+
+/*
+ * The places of a pose moved to another camera: a step a joint, where making
+ * them from the bones takes a sum over each joint's weights. No normals.
+ */
+static void pk_moved(float *restrict o, const float *restrict b,
+		     const float D[12], uint32_t slots)
+{
+	for (; slots; --slots, o += 24, b += 24)
+		for (int r = 0; r < 3; ++r) {
+			const float x = D[4 * r], y = D[4 * r + 1],
+				    z = D[4 * r + 2];
+
+			o[4 * r] = x * b[0] + y * b[4] + z * b[8];
+			o[4 * r + 1] = x * b[1] + y * b[5] + z * b[9];
+			o[4 * r + 2] = x * b[2] + y * b[6] + z * b[10];
+			o[4 * r + 3] =
+				x * b[3] + y * b[7] + z * b[11] + D[4 * r + 3];
+		}
 }
 
 static int pk_blocks(void *owner, const float P[12], const float N[9], int lit,
@@ -3231,10 +3684,31 @@ static int pk_blocks(void *owner, const float P[12], const float N[9], int lit,
 			out[1] = g_pd.set[k].b[1];
 			return 1;
 		}
+	/* the glow's: the body's own, but for the way z goes */
+	if (lit && g_pd.from[0] && !memcmp(P, g_pd.from_p, 12 * sizeof(*P)) &&
+	    !memcmp(N, g_pd.from_n, 6 * sizeof(*N))) {
+		float z = 0.0f, off = 0.0f;
+
+		for (int c = 6; c < 9; ++c)
+			z += N[c] * g_pd.from_n[c];
+		z = z < 0.0f ? -1.0f : 1.0f;
+		for (int c = 6; c < 9; ++c)
+			off += fabsf(N[c] - z * g_pd.from_n[c]);
+		if (off == 0.0f) {
+			g_pd.from_z = z;
+			out[0] = g_pd.from[0];
+			out[1] = g_pd.from[1];
+			return 1;
+		}
+	}
 	const int halves = 1 + (g_pd.mirror != 0);
 	const uint32_t bytes = 96u * p->nslots;
 	const uint64_t t0 = rt_monotonic_ns();
 	float *b[2] = { NULL, NULL };
+	float D[12];
+	const int moved = !lit && g_pd.from[0] &&
+			  (halves < 2 || g_pd.from[1]) &&
+			  pk_step(D, P, g_pd.from_p);
 
 	for (int h = 0; h < halves; ++h) {
 		/*
@@ -3245,11 +3719,16 @@ static int pk_blocks(void *owner, const float P[12], const float N[9], int lit,
 		g_pd.pre[h] = NULL;
 		if (!b[h])
 			return 0;
+		if (moved) {
+			pk_moved(b[h], g_pd.from[h], D, p->nslots);
+			continue;
+		}
 		gxc_pal_compose_ctx(p, g_pd.bones, g_pd.nb, P, Nn,
 				    (gxchars_palskin_mutation & 1u) ? 0 : h,
-				    b[h], g_pd.gen);
-		pk_written(b[h], bytes);
+				    b[h], g_pd.gen, h ? b[0] : NULL);
 	}
+	for (int h = 0; h < halves; ++h)
+		pk_written(b[h], bytes);
 	g_pk.compose_ns += rt_monotonic_ns() - t0;
 	++g_pk.sets, g_pk.blocks += (uint64_t)halves,
 		g_pk.block_bytes += (uint64_t)bytes * (uint64_t)halves;
@@ -3340,6 +3819,39 @@ static int pk_skin(void *owner, struct GfxNative *h0, struct GfxNative *h1)
 }
 
 /*
+ * A large mesh's posed boxes, both halves', at these bones. Found again while
+ * the pose stays: a tree stands still, and its actors share the mesh.
+ */
+static float (*pk_boxes(struct PkMesh *pm, const float *bones, uint32_t nb,
+			int mirror))[6]
+{
+	uint64_t h = 14695981039346656037ull;
+
+	for (uint32_t i = 0; i < 16u * nb; ++i) {
+		uint32_t w;
+
+		memcpy(&w, bones + i, 4);
+		h = (h ^ w) * 1099511628211ull;
+	}
+	h |= 1;
+	for (uint32_t i = 0; i < PK_POSES; ++i)
+		if (pm->pose[i].bones == h)
+			return pm->pose[i].box;
+	const uint32_t at = pm->pose_at++ % PK_POSES;
+
+	for (int pass = 0; pass <= (mirror != 0); ++pass)
+		gxc_skin_box(pm->m, bones, nb, pass, pm->pose[at].box[pass]);
+	pm->pose[at].bones = h;
+	++g_pk.boxes;
+	return pm->pose[at].box;
+}
+
+#ifdef HAVE_SIL
+#include "gxchars_shape.h"
+#include "gxchars_shine.h"
+#endif
+
+/*
  * the mesh drawn by the palette (1: the walk ran, its writes made, the game's
  * draw skipped), or 0: the CPU path (counted)
  */
@@ -3347,12 +3859,22 @@ static int pk_walk(Guest *g, struct GxcMesh *m, uint32_t res, uint32_t model,
 		   uint32_t vbuf, int mirror, uint32_t pal, uint32_t nb)
 {
 	const uint32_t halves = 1u + (uint32_t)mirror;
+
+#ifdef HAVE_SIL
+	shape_room(model);
+#endif
 	++g_pk.draws;
 	g_pk.halves += halves;
-	const int why = pk_why(g, m, model, mirror);
+	int boxed;
+	const int why = pk_why(g, m, model, mirror, &boxed);
 
 	if (why >= 0) {
+		static uint32_t told[PKW_COUNT];
+
 		g_pk.why[why] += halves;
+		if (pk_large(m) && g_pk_on && told[why]++ < 4)
+			rt_log("[palskin] a large mesh of %u vertices left to the CPU: %s\n",
+			       (unsigned int)m->total, PKW_NAME[why]);
 		return 0;
 	}
 	struct PkMesh *pm = (struct PkMesh *)m->palx;
@@ -3387,11 +3909,25 @@ static int pk_walk(Guest *g, struct GxcMesh *m, uint32_t res, uint32_t model,
 	for (int k = 0; k < GFX_PAL_FELL_COUNT; ++k)
 		fell += g_pk_st.fell[k];
 	g_pd.fell0 = fell;
+	static float bone_box[2][6];
+	float (*boxes)[6] = NULL;
+
+	if (boxed && pm->big) {
+		boxes = pk_boxes(pm, g_pd.bones, nb, mirror);
+	} else if (boxed) {
+		boxes = bone_box;
+		for (uint32_t h = 0; h < halves; ++h)
+			gxc_bone_box(pm->bb, g_pd.bones, nb, (int)h, boxes[h]);
+	}
+	g_pk.boxed += boxed ? halves : 0;
+
+	g_pk.big += halves * pm->big;
 	for (int pass = 0; pass < (int)halves; ++pass) {
 		struct GfxNative *x = &g_pass[pass];
 
 		x->pos = pm->gp.pos, x->nrm = pm->gp.nrm, x->tex = m->tex,
-		x->nverts = m->total, x->box = NULL, x->list = NULL;
+		x->nverts = m->total, x->list = NULL;
+		x->box = boxes ? boxes[pass] : NULL;
 		x->committed = NULL;
 		x->pal = &pm->gp;
 		x->pal_seg = 0;
@@ -3400,7 +3936,15 @@ static int pk_walk(Guest *g, struct GxcMesh *m, uint32_t res, uint32_t model,
 	++g_b.meshes;
 	const uint64_t tw0 = g_cpkc.t_mesh ? rt_monotonic_ns() : 0;
 
+#ifdef HAVE_SIL
+	g_shape_taken = b_sil_gate(model) && shape_take(model, vbuf, pal);
+#endif
 	b_walk(m, res, model, vbuf, g_pass, mirror, 0, &o);
+#ifdef HAVE_SIL
+	if (g_shape_taken)
+		shape_posed();
+#endif
+	g_shape_taken = 0;
 	if (tw0) {
 		/*
 		 * (the [cpkt] clock: the walk with its groups' calls out, and
@@ -3420,6 +3964,10 @@ static int pk_walk(Guest *g, struct GxcMesh *m, uint32_t res, uint32_t model,
 	g_pk.mixed += g_pk_st.groups != g_pd.groups0 && fell != g_pd.fell0;
 	pm->last = g_frame;
 	pk_front(pm);
+#ifdef HAVE_SHINE
+	if (shine_wanted())
+		shine_take(m, model, vbuf, pal, nb, mirror);
+#endif
 	g_pd.m = NULL;
 	g_pd.pm = NULL;
 	rt_return(g, 0, 0x18);
@@ -3431,13 +3979,14 @@ static void pk_setup(void)
 	const int want = pk_switch();
 
 	g_pk_log = env_int("FFXI_GX_PALSKIN_LOG", 0);
+	g_pk_cube = env_int("FFXI_GX_PALSKIN_CUBE", 0);
 	/*
 	 * (a setup again, the tests': the cache made again, every mesh's data
 	 * with the old one)
 	 */
 	g_pk_armed = g_pk_on = 0;
 	g_pk_head = g_pk_tail = g_pk_grave = NULL;
-	g_pk_held = g_pk_held_max = 0;
+	g_pk_held = g_pk_held_max = g_pk_big = 0;
 	g_pk_since = 0;
 	memset(&g_pk, 0, sizeof(g_pk)), memset(&g_pk_st, 0, sizeof(g_pk_st)),
 		memset(&g_pk_dry, 0, sizeof(g_pk_dry));
@@ -3474,6 +4023,11 @@ static void pk_setup(void)
 		  bm = env_int("FFXI_GX_PALSKIN_BUILD", 8);
 	g_pk_cap = (uint32_t)(kb > 0 ? kb : 640) << 10,
 	g_pk_build_max = (uint32_t)(bm > 0 ? bm : 8);
+	g_pk_box = env_int("FFXI_GX_PALSKIN_BOX", 1);
+	const int big = env_int("FFXI_GX_PALSKIN_BIG", 1024),
+		  bkb = env_int("FFXI_GX_PALSKIN_BIG_KB", 1024);
+	g_pk_big_verts = (uint32_t)(big > 0 ? big : 0),
+	g_pk_big_cap = (uint32_t)(bkb > 0 ? bkb : 0) << 10;
 	const char *gap = getenv("FFXI_GX_PALSKIN_GAP");
 
 	if (gap && gap[0] && atof(gap) > 0)
@@ -3481,6 +4035,9 @@ static void pk_setup(void)
 	gxc_palx_free = pk_palx_free;
 	g_pk_armed = 1;
 	g_pk_on = want != 0;
+#ifdef HAVE_SHINE
+	shine_setup();
+#endif
 	rt_log("[palskin] armed (FFXI_GX_PALSKIN=%d, %s): a stage B mesh the palette takes is skinned by GX's matrix palette; lists and columns under %u KB, %u builds a frame, the gap %g%s\n",
 	       want, g_pk_on ? "on" : "off until the lever sets it",
 	       g_pk_cap >> 10, g_pk_build_max, (double)g_pk_gap,
@@ -3497,6 +4054,9 @@ static void pk_log(uint64_t now)
 	}
 	if (now - g_pk_since < 2000000000ull)
 		return;
+#ifdef HAVE_SHINE
+	shine_log();
+#endif
 	const double sec = (double)(now - g_pk_since) * 1e-9;
 	const uint32_t frames = g_frame - g_pk_frame0 ? g_frame - g_pk_frame0 :
 							1;
@@ -3507,6 +4067,7 @@ static void pk_log(uint64_t now)
 	d.halves = g_pk_st.halves - g_pk.st0.halves;
 	d.calls = g_pk_st.calls - g_pk.st0.calls,
 	d.refs = g_pk_st.refs - g_pk.st0.refs;
+	d.relit = g_pk_st.relit - g_pk.st0.relit;
 	d.nothing = g_pk_st.nothing - g_pk.st0.nothing,
 	d.skin_failed = g_pk_st.skin_failed - g_pk.st0.skin_failed;
 	for (int k = 0; k < GFX_PAL_FELL_COUNT; ++k)
@@ -3526,7 +4087,7 @@ static void pk_log(uint64_t now)
 
 	for (int k = 0; k < PKW_COUNT; ++k)
 		left += g_pk.why[k];
-	rt_log("[palskin] %s: %.1f s (%u frames): mesh draws %.1f a frame (%.1f halves), by the palette %.1f (%.1f%% of halves); halves left: %s; groups by the palette %.1f (%.1f halves, %.1f list calls, %.0f references), left to the old way: point %.1f, decl %.1f, order %.1f, begin %.1f, list %.1f, block %.1f, call %.1f, not drawn %.1f; nothing %.1f; meshes skinned for them %.1f, mixed %.1f; built %llu (%llu KB), unlit shapes %llu, evicted %llu, stale %llu, freed %llu; held %u KB (most %u) of %u; blocks %.1f a frame (%.1f entries, %.0f KB), compose %.0f us a frame; terms since the start %llu for %llu entries (%llu of %llu composes kept the actor's)\n",
+	rt_log("[palskin] %s: %.1f s (%u frames): mesh draws %.1f a frame (%.1f halves), by the palette %.1f (%.1f%% of halves); halves left: %s; groups by the palette %.1f (%.1f halves, %.1f list calls, %.0f references), left to the old way: point %.1f, decl %.1f, order %.1f, begin %.1f, list %.1f, block %.1f, call %.1f, not drawn %.1f; nothing %.1f; meshes skinned for them %.1f, mixed %.1f; built %llu (%llu KB), unlit shapes %llu, evicted %llu, stale %llu, freed %llu; held %u KB (most %u) of %u; blocks %.1f a frame (%.1f entries, %.0f KB), compose %.0f us a frame; given a box %.1f halves a frame, lamps made one light %.1f groups; large meshes %.1f, %u KB of %u, boxes made %llu; terms since the start %llu for %llu entries (%llu of %llu composes kept the actor's)\n",
 	       g_pk_on ? "on" : "off", sec, frames, (double)g_pk.draws / f,
 	       (double)g_pk.halves / f, (double)g_pk.taken / f,
 	       g_pk.halves ? 100.0 * (double)(g_pk.halves - left) /
@@ -3546,9 +4107,11 @@ static void pk_log(uint64_t now)
 	       (unsigned long long)g_pk.freed, g_pk_held >> 10,
 	       g_pk_held_max >> 10, g_pk_cap >> 10, (double)g_pk.blocks / f,
 	       (double)g_pk.entries / f, (double)g_pk.block_bytes / f / 1024.0,
-	       (double)g_pk.compose_ns / f / 1000.0, (unsigned long long)terms,
-	       (unsigned long long)entries, (unsigned long long)kept,
-	       (unsigned long long)composes);
+	       (double)g_pk.compose_ns / f / 1000.0, (double)g_pk.boxed / f,
+	       (double)d.relit / f, (double)g_pk.big / f, g_pk_big >> 10,
+	       g_pk_big_cap >> 10, (unsigned long long)g_pk.boxes,
+	       (unsigned long long)terms, (unsigned long long)entries,
+	       (unsigned long long)kept, (unsigned long long)composes);
 	if (g_psk) {
 		const struct GxcPalDry *a = &g_pk_dry;
 
@@ -3698,10 +4261,16 @@ int gxchars_mesh_draw(Guest *g, uint32_t res, uint32_t model, uint32_t pal,
 		 * nothing skinned here
 		 */
 		g_cpkc.t_mesh = g_cpkc.on ? rt_monotonic_ns() : 0;
-		bwhy = b_why(m, res, model, vbuf);
+		int glow = 0;
+#ifdef HAVE_SHINE
+		glow = shine_wanted() && shine_on();
+#endif
+		bwhy = b_why(m, res, model, vbuf, glow);
 		if (bwhy < 0 &&
 		    pk_walk(g, m, res, model, vbuf, mirror, pal, nb))
 			return 1;
+		if (bwhy < 0 && glow)
+			bwhy = 1; /* the game's own */
 	}
 #endif
 	uint64_t t0 = rt_monotonic_ns();
@@ -3759,7 +4328,7 @@ int gxchars_mesh_draw(Guest *g, uint32_t res, uint32_t model, uint32_t pal,
 		 * stage B's dry check: the walk without drawing, then the
 		 * game's own draw (its skin too), compared
 		 */
-		int why = b_why(m, res, model, vbuf);
+		int why = b_why(m, res, model, vbuf, 0);
 
 		if (why >= 0) {
 			++g_b.why[why];
@@ -3812,7 +4381,7 @@ int gxchars_mesh_draw(Guest *g, uint32_t res, uint32_t model, uint32_t pal,
 	if (g_mode == 2) {
 		/* stage B: the stream walked here, a packet a segment */
 		const uint64_t tm0 = g_cpkc.on ? rt_monotonic_ns() : 0;
-		int why = bwhy != -2 ? bwhy : b_why(m, res, model, vbuf);
+		int why = bwhy != -2 ? bwhy : b_why(m, res, model, vbuf, 0);
 
 		if (why < 0) {
 			struct BOut o;
@@ -3891,6 +4460,9 @@ void gxchars_frame(void)
 	if (!g_ready)
 		return;
 	++g_frame;
+#ifdef HAVE_SIL
+	shape_frame();
+#endif
 #ifdef HAVE_GXCHARS
 	if (g_g1)
 		g1_frame(rt_monotonic_ns());

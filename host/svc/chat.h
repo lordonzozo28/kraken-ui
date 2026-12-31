@@ -31,12 +31,18 @@ void xi_chat_init(void);
 void xi_chat_frame(void);
 /* The chat input line's text and whether it is open. */
 int xi_chat_input(char *out, size_t n);
+/*
+ * The letters typed in the Japanese client that Enter has not confirmed yet.
+ * They are not part of xi_chat_input. Returns the length.
+ */
+size_t xi_chat_unconfirmed(char *out, size_t n);
 int xi_chat_input_open(void);
 /*
  * Whether the player is typing in the chat line (state 4 or 5; 3 is
  * idle). iOS shows its keyboard then.
  */
 int xi_chat_typing(void);
+/* Replaces the chat line's text and puts the cursor at its end. */
 void xi_chat_set_input(const char *text);
 
 #ifdef __cplusplus

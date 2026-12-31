@@ -7,6 +7,7 @@
 
 #include "plat.h"
 #include "sewave.h"
+#include "../runtime/portable/winapi/dsound.h"
 
 static uint32_t rd32(const uint8_t *p)
 {
@@ -152,7 +153,7 @@ void se_play(SePlayer *p, int slot, const SeWave *w, float gain)
 		p->spec[slot] = want;
 	}
 	SDL_ClearAudioStream(*s);
-	SDL_SetAudioStreamGain(*s, gain);
+	SDL_SetAudioStreamGain(*s, dsound_muted() ? 0.0f : gain);
 	SDL_PutAudioStreamData(*s, w->pcm,
 			       (int)(w->frames * w->channels * sizeof *w->pcm));
 }

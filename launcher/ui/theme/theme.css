@@ -182,7 +182,7 @@ body { background: transparent; }
   animation: pol-panel var(--pol-slow) var(--pol-out) both;
 }
 #home::before {
-  content: "Play"; position: absolute; left: -6px; top: -22px; height: 32px; padding: 0 22px;
+  content: attr(data-caption); position: absolute; left: -6px; top: -22px; height: 32px; padding: 0 22px;
   display: flex; align-items: center; background: #fff; border: 4px solid var(--pol-navy); border-radius: 16px;
   font-weight: 700; font-size: 14px; color: var(--pol-ink);
 }
@@ -327,7 +327,7 @@ body { background: transparent; }
 
 /* home: the Accounts panel */
 #home { display: flex; flex-direction: column; justify-content: flex-start; align-items: stretch; gap: 0; padding: 26px 22px 20px; bottom: 110px; transition: opacity var(--pol-base) var(--pol-out); }
-#home::before { content: "Accounts"; }
+#home::before { content: attr(data-caption); }
 .avatars, .who, #no-accounts { display: none !important; }
 body[data-view="addons"] #home, body[data-view="settings"] #home, body[data-view="phone"] #home { opacity: 0; pointer-events: none; }
 .acct-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; }
@@ -355,6 +355,35 @@ body[data-view="addons"] #home, body[data-view="settings"] #home, body[data-view
 .acct-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .acct-text b { font-size: 16px; }
 .acct-text small { font-size: 12px; color: var(--dim); }
+.acct-playing { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
+.acct-playing::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #3f9b52; }
+.acct-playing + .acct-cog { margin-left: 0; }
+.groups { flex: none; padding: 8px 14px 0; border-top: 1px solid rgba(7,45,89,.18); }
+.groups[hidden] { display: none; }
+.groups-head, .group-row { display: flex; align-items: center; gap: 10px; min-height: 36px; }
+.groups-head small { color: var(--dim); }
+.groups-head .button { margin-left: auto; }
+.group-list { max-height: 84px; overflow: auto; }
+.group-row { padding: 3px 0; }
+.group-text { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+.group-text b { flex: none; }
+.group-text small { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-row .button:disabled { opacity: .5; }
+.group-card { width: 460px; }
+.group-name { display: flex; align-items: center; gap: 12px; padding: 14px 20px 8px; font-weight: 700; }
+.group-name input { flex: 1; height: 34px; padding: 0 12px; border: 2px solid #9aa6ae; border-radius: 8px; background: #fff; color: var(--pol-ink); font: inherit; font-weight: 400; }
+.group-name input:focus { outline: none; border-color: var(--pol-action); }
+.group-accounts { overflow: auto; min-height: 0; padding: 4px 20px 10px; }
+.group-accounts label { display: flex; align-items: center; gap: 12px; padding: 6px 0; cursor: pointer; }
+.group-accounts input { accent-color: var(--pol-action); color-scheme: light; }
+.group-foot { display: flex; justify-content: flex-end; gap: 10px; }
+#group-delete { margin-right: auto; }
+#group-delete[hidden] { display: none; }
+.one-window { display: flex; align-items: center; gap: 12px; min-height: 34px; padding: 10px 14px 0; font-size: 14px; }
+.one-window[hidden], .one-window .button[hidden] { display: none; }
+.one-window label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.one-window input { accent-color: var(--pol-action); color-scheme: light; }
+.one-window .button { margin-left: auto; }
 .acct-foot { display: flex; gap: 10px; padding-top: 12px; }
 .acct-foot .button[hidden] { display: none; }
 #acct-signin { margin-left: auto; }
@@ -528,7 +557,7 @@ body:not(.signin-open) #phase-select { display: none; }
 #sheet-settings .card-head, #sheet-addons .card-head, #sheet-phone .card-head { padding-top: 22px; min-height: 22px; }
 #sheet-settings .card-head, #sheet-addons .card-head, #sheet-phone .card-head { border-bottom: none; padding-top: 10px; }
 #phone-title { font-size: 0; }
-#phone-title::after { content: "Phone"; font-size: 14px; }
+#phone-title::after { content: attr(data-caption); font-size: 14px; }
 
 /* account rows, as the PlayOnline ID row: an emblem, a dark pill with the id, the name under it */
 .acct-row {

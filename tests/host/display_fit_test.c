@@ -59,6 +59,14 @@ int main(void)
 	thor.ui_scale = 3.0f;
 	display_policy(&thor, &o);
 	expect("scale 3 too small: the fit's", o.menu_h, 1080);
+	/* a cutout beside the picture: the rect must end inside the window */
+	DisplayIn cutout = { 914, 411, 2400 / 914.0f, 49, 0, 866, 411, 1.0f };
+
+	cutout.px_w = 2400;
+	cutout.px_h = 1080;
+	display_policy(&cutout, &o);
+	expect("cutout rect x", o.rect_x, 129);
+	expect("cutout rect end", o.rect_x + o.rect_w, 2400);
 	if (!failed)
 		printf("display_fit_test: ok\n");
 	return failed;

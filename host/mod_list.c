@@ -1,9 +1,6 @@
 /*
  * The rows of Config > Addons: the mods that are built (svc/mods.h), then the
  * addon host's addons (host/addons/manage.c), when there is an addon host.
- *
- * A mod's switch is saved at once and applies at the next start, so its row
- * says Restart while the switch and the running mod differ.
  */
 #include "mod_list.h"
 
@@ -39,8 +36,12 @@ static int is_new(int i)
 
 static int get(int i)
 {
-	return i < g_nbuilt ? mods_wanted(g_built[i]) :
-			      g_lua->get(i - g_nbuilt);
+	int m;
+
+	if (i >= g_nbuilt)
+		return g_lua->get(i - g_nbuilt);
+	m = g_built[i];
+	return mods_wanted(m) && mods_state(m) != MOD_FAILED;
 }
 
 static void set(int i, int on)
@@ -57,18 +58,26 @@ static void seen(void)
 		g_lua->seen();
 }
 
-static int restart(int i)
+static int settings(int i)
 {
-	enum mod_state s;
-
-	if (i >= g_nbuilt)
-		return 0;
-	s = mods_state(g_built[i]);
-	return mods_wanted(g_built[i]) ? s == MOD_OFF : s == MOD_ON;
+	return i < g_nbuilt && mods_has_settings(g_built[i]);
 }
 
-static const struct ModernAddons OPS = { scan, name_of, kind_of, is_new,
-					 get,  set,	seen,	 restart };
+static void open_settings(int i)
+{
+	if (i < g_nbuilt)
+		mods_show_settings(g_built[i], 1);
+}
+
+static const struct ModernAddons OPS = { .scan = scan,
+					 .name = name_of,
+					 .kind = kind_of,
+					 .is_new = is_new,
+					 .get = get,
+					 .set = set,
+					 .seen = seen,
+					 .settings = settings,
+					 .open_settings = open_settings };
 
 const struct ModernAddons *mod_list_menu(const struct ModernAddons *addons)
 {

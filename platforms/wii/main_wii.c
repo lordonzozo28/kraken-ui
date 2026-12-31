@@ -24,23 +24,29 @@
 #include <unistd.h>
 
 #include <gccore.h>
-#include <network.h>
 #include <ogc/lwp_watchdog.h>
 #include <tuxedo/thread.h>
 #include <wiiuse/wpad.h>
 
 #include "app_wii.h"
 #include "crash_capture.h"
+#include "crash_dump.h"
 #include "exit_wii.h"
 #include "gthread.h"
+#include "gwin.h"
 #include "heap_watch.h"
 #include "host_wii.h"
+#include "zone_time.h"
+#include "../../runtime/portable/winapi/d3d8.h"
 #include "ios_trace.h"
+#include "load_screen.h"
 #include "loader/return_area.h"
 #include "mmu_wii.h"
 #include "net_stream.h"
 #include "pads_wii.h"
 #include "plat.h"
+#include "page_fetch.h"
+#include "play_profile.h"
 #include "region_map.h"
 #include "tls_wii.h"
 #include "wii_wide.h"
@@ -90,6 +96,7 @@ static ssize_t err_write(struct _reent *r, void *fd, const char *buf, size_t n)
 	for (size_t i = 0; i < n; ++i) {
 		if (buf[i] == '\n' || g_len == sizeof(g_line) - 1) {
 			g_line[g_len] = 0;
+			xi_load_said(g_line);
 			xi_logf("%s", g_line);
 			g_len = 0;
 			if (buf[i] == '\n')
@@ -266,6 +273,8 @@ static uint32_t g_beat_head, g_beat_tail;
 
 static void *beat_writer(void *arg)
 {
+	uint32_t secs = 0;
+
 	(void)arg;
 	LWP_SetThreadPriority(LWP_GetSelf(), 40);
 	for (;;) {
@@ -273,6 +282,14 @@ static void *beat_writer(void *arg)
 		int wrote = 0;
 
 		usleep(1000000);
+		if (++secs % 30u == 0) {
+			static char heap[400];
+
+			xi_heap_text(heap, sizeof(heap));
+			xi_net_stream_line(heap);
+			xi_wii_card_note(heap);
+			wrote = 1;
+		}
 		/* Finished threads no new one has joined yet (plat_posix.c). */
 		plat_wii_reap();
 		head = __atomic_load_n(&g_beat_head, __ATOMIC_ACQUIRE);
@@ -416,8 +433,17 @@ static size_t beat_clean(char *out, size_t cap, const struct XiMmuStats *m,
 						"";
 	size_t n = 0;
 
+	if (m->zip_units)
+		PUT("; packed: %u pages in %u of %u KB, %u KB on the card too, %u in, %u back, %u faults wrote for room",
+		    (unsigned int)m->zip_pages,
+		    (unsigned int)((m->zip_units - m->zip_free) / 4u),
+		    (unsigned int)(m->zip_units / 4u),
+		    (unsigned int)(m->zip_saved / 4u),
+		    (unsigned int)(m->zip_put - was->zip_put),
+		    (unsigned int)(m->zip_got - was->zip_got),
+		    (unsigned int)(m->zip_waits - was->zip_waits));
 	if (!m->clean_n && m->clean_batches == was->clean_batches)
-		return 0;
+		return n;
 	PUT("; clean (%u ahead%s): %u pages cleaned in %u batches, %u write calls %u KB %.0f ms, locked %.1f ms; wasted %u changed again, %u lost, %u not written; gave way %u times, frozen %u, longest call %u ms; reclaims that still waited on a write %u of %u",
 	    (unsigned int)m->clean_n, dead,
 	    (unsigned int)(m->clean_cleaned - was->clean_cleaned),
@@ -569,6 +595,41 @@ static size_t beat_files(char *out, size_t cap)
 	return n;
 }
 
+/*
+ * The file-loading threads since the last beat: their turns at the guest lock
+ * and the time spent waiting for one, holding it, and off it (gt_loader).
+ */
+static size_t beat_loader(char *out, size_t cap)
+{
+	static struct GtLoaderStats was;
+	struct GtLoaderStats s;
+	size_t n = 0;
+
+	gt_loader_stats(&s);
+	if (s.waits != was.waits)
+		PUT("; loader: %u turns, waited %.0f ms (longest %.1f), held %.0f ms, off %.0f ms, short turns %s",
+		    (unsigned int)(s.waits - was.waits),
+		    (s.wait_us - was.wait_us) / 1e3, s.longest_us / 1e3,
+		    (s.held_us - was.held_us) / 1e3,
+		    (s.free_us - was.free_us) / 1e3, s.share ? "on" : "off");
+	was = s;
+	return n;
+}
+
+/* The walls read back ahead of the game (page_fetch.h). */
+static size_t beat_fetch(char *out, size_t cap)
+{
+	uint32_t waits, reads, full;
+	size_t n = 0;
+
+	xi_page_fetch_stats(&waits, &reads, &full);
+	if (waits || reads)
+		PUT("; walls: %u waits, %u reads ahead, %u asks refused",
+		    (unsigned int)waits, (unsigned int)reads,
+		    (unsigned int)full);
+	return n;
+}
+
 /* The game thread's Sleep calls, and its waits for the guest lock after. */
 static size_t beat_sleeps(char *out, size_t cap)
 {
@@ -582,6 +643,216 @@ static size_t beat_sleeps(char *out, size_t cap)
 		    (unsigned int)(sl[0] - was[0]), (sl[1] - was[1]) / 1e6,
 		    (sl[2] - was[2]) / 1e6);
 	memcpy(was, sl, sizeof(sl));
+	return n;
+}
+
+/*
+ * The game heap's small blocks: their runs and live blocks, then frees and
+ * reused blocks since the last beat, with those whose page was swapped out.
+ */
+static size_t beat_gheap(char *out, size_t cap)
+{
+	static struct GheapSmall was;
+	struct GheapSmall g;
+	size_t n = 0;
+
+	gheap_small(&g);
+	if (g.frees == was.frees && g.reuses == was.reuses &&
+	    g.bumps == was.bumps)
+		return 0;
+	PUT("; heap small: %u KB in runs, %u KB live in %u blocks, %u new, %u frees (%u out), %u reused (%u out)",
+	    (unsigned int)g.runs * 256u, (unsigned int)g.live_kb,
+	    (unsigned int)g.live, (unsigned int)(g.bumps - was.bumps),
+	    (unsigned int)(g.frees - was.frees),
+	    (unsigned int)(g.frees_out - was.frees_out),
+	    (unsigned int)(g.reuses - was.reuses),
+	    (unsigned int)(g.reuses_out - was.reuses_out));
+	if (g.tables_kb)
+		PUT(", %u KB tables, %u pages zeroed unread",
+		    (unsigned int)g.tables_kb,
+		    (unsigned int)(g.zero_unread - was.zero_unread));
+	was = g;
+	return n;
+}
+
+/* The code read back on demand since the last beat (xi_mmu_code_blob). */
+static size_t beat_code(char *out, size_t cap)
+{
+	static struct XiMmuStats was;
+	struct XiMmuStats s;
+	size_t n = 0;
+
+	xi_mmu_stats(&s);
+	if (s.code_mode == XI_MMU_CODE_SWAP && s.code_read != was.code_read)
+		PUT("; code: %u pages read in %u ms, %u dropped (%u pages for it)",
+		    (unsigned int)(s.code_read - was.code_read),
+		    (unsigned int)((s.code_ns - was.code_ns) / 1000000u),
+		    (unsigned int)(s.code_reclaimed - was.code_reclaimed),
+		    (unsigned int)s.code_frames);
+	was = s;
+	return n;
+}
+
+static void log_site(const char *by, const struct GheapSite *s)
+{
+	const uint32_t *r = s->ret;
+
+	xi_logf("[heapsites] %s: %u faults %u ms, %u KB live in %u blocks (%u KB in %u made): game %08x %08x %08x %08x %08x %08x, host %08x",
+		by, (unsigned int)s->faults,
+		(unsigned int)(s->fault_us / 1000u),
+		(unsigned int)(s->live_bytes >> 10), (unsigned int)s->live,
+		(unsigned int)(s->bytes >> 10), (unsigned int)s->blocks,
+		(unsigned int)r[0], (unsigned int)r[1], (unsigned int)r[2],
+		(unsigned int)r[3], (unsigned int)r[4], (unsigned int)r[5],
+		(unsigned int)s->host);
+}
+
+/* FFXI_WII_FAULTRING: slow data faults by the code address that made them */
+struct FaultPc {
+	uint32_t pc, region, n, us;
+};
+#define FAULT_PCS 1024u
+static struct FaultPc *g_fault_pcs;
+static uint32_t g_fault_lost, g_fault_owned[3];
+
+static void count_fault(const struct XiMmuFault *f)
+{
+	uint32_t h = (f->pc >> 2) * 2654435761u ^ f->region;
+
+	if (f->region == XI_REG_GH_SMALL)
+		g_fault_owned[gheap_fault(f->ea, f->us)]++;
+	for (uint32_t k = 0; k < FAULT_PCS; ++k) {
+		struct FaultPc *e = &g_fault_pcs[(h + k) % FAULT_PCS];
+
+		if (!e->n) {
+			e->pc = f->pc;
+			e->region = f->region;
+		} else if (e->pc != f->pc || e->region != f->region) {
+			continue;
+		}
+		e->n++;
+		e->us += f->us;
+		return;
+	}
+}
+
+static void log_fault_pcs(void)
+{
+	static const char *const names[] = XI_REG_NAMES;
+	struct FaultPc top[20];
+	uint32_t n = 0;
+
+	for (uint32_t i = 0; i < FAULT_PCS; ++i) {
+		const struct FaultPc *e = &g_fault_pcs[i];
+		uint32_t at;
+
+		if (!e->n)
+			continue;
+		if (n < 20)
+			at = n++;
+		else if (e->us > top[19].us)
+			at = 19;
+		else
+			continue;
+		while (at && top[at - 1].us < e->us) {
+			top[at] = top[at - 1];
+			--at;
+		}
+		top[at] = *e;
+	}
+	for (uint32_t i = 0; i < n; ++i)
+		xi_logf("[faultpc] %08x %s: %u faults %u ms",
+			(unsigned int)top[i].pc,
+			top[i].region < XI_REG_N ? names[top[i].region] : "?",
+			(unsigned int)top[i].n,
+			(unsigned int)(top[i].us / 1000u));
+	xi_logf("[faultpc] small-block faults: %u to a site, %u not (tag out or none), %u in no run; %u lost to a full ring",
+		(unsigned int)g_fault_owned[1], (unsigned int)g_fault_owned[2],
+		(unsigned int)g_fault_owned[0], (unsigned int)g_fault_lost);
+}
+
+/*
+ * FFXI_WII_HEAPSITES and FFXI_WII_FAULTRING: the faults are counted every
+ * beat; once a minute the top small-block sites (by fault time, then by live
+ * bytes), the top faulting code and the Direct3D guest copies are logged.
+ */
+static void log_heap_sites(void)
+{
+	static int on = -1;
+	static uint32_t beats;
+	static struct XiMmuFault f[256];
+	struct GheapSite s[15];
+	uint32_t got, lost;
+
+	if (on < 0) {
+		const char *e = getenv("FFXI_WII_FAULTRING");
+
+		on = e && !strcmp(e, "1");
+		if (on) {
+			g_fault_pcs = calloc(FAULT_PCS, sizeof(*g_fault_pcs));
+			on = g_fault_pcs != NULL;
+			xi_mmu_fault_ring(on);
+		}
+	}
+	while (on && (got = xi_mmu_faults(f, 256, &lost)) + lost) {
+		g_fault_lost += lost;
+		for (uint32_t i = 0; i < got; ++i)
+			count_fault(&f[i]);
+	}
+	if (++beats % 12u)
+		return;
+	if (on)
+		log_fault_pcs();
+	if (!gheap_sites_on())
+		return;
+	uint32_t n = gheap_sites(s, 15, 1), kb[3], objs[3];
+
+	for (uint32_t i = 0; i < n; ++i)
+		log_site("by faults", &s[i]);
+	n = gheap_sites(s, 8, 0);
+	for (uint32_t i = 0; i < n; ++i)
+		log_site("by live bytes", &s[i]);
+	d3d8_copies(kb, objs);
+	xi_logf("[heapsites] Direct3D guest copies: vertex buffers %u KB (%u), index buffers %u KB (%u), textures and surfaces %u KB (%u)",
+		(unsigned int)kb[0], (unsigned int)objs[0], (unsigned int)kb[1],
+		(unsigned int)objs[1], (unsigned int)kb[2],
+		(unsigned int)objs[2]);
+}
+
+/*
+ * File-backed pages (FFXI_WII_FILEPAGES): big DAT reads mapped and their
+ * pages, pages the pager read from the DATs (reads, time), pages the clock
+ * dropped unwritten and pages changed, then maps refused and reads that fell
+ * back to libfat.
+ */
+static size_t beat_filepages(char *out, size_t cap, const struct XiMmuStats *m,
+			     const struct XiMmuStats *was)
+{
+	static uint32_t big_was;
+	struct PlatWiiFilePages p;
+	size_t n = 0;
+
+	plat_wii_file_pages_stats(&p);
+	if (m->file_maps == was->file_maps &&
+	    m->file_reads == was->file_reads &&
+	    m->file_dropped == was->file_dropped &&
+	    m->file_refused == was->file_refused && p.big == big_was)
+		return 0;
+	big_was = p.big;
+	PUT("; file pages: %u mapped in %u reads, %u read in %u (%.0f ms), %u dropped, %u changed, %u reclaims for them, %u reads short of frames",
+	    (unsigned int)(m->file_mapped - was->file_mapped),
+	    (unsigned int)(m->file_maps - was->file_maps),
+	    (unsigned int)(m->file_read - was->file_read),
+	    (unsigned int)(m->file_reads - was->file_reads),
+	    (double)(m->file_ns - was->file_ns) / 1e6,
+	    (unsigned int)(m->file_dropped - was->file_dropped),
+	    (unsigned int)(m->file_changed - was->file_changed),
+	    (unsigned int)(m->file_reclaims - was->file_reclaims),
+	    (unsigned int)(m->file_short - was->file_short));
+	PUT(" (all run: %u big reads, %u of files not mapped, %u maps failed, %u refused, %u DATs written, %u reads through libfat)",
+	    (unsigned int)p.big, (unsigned int)p.nopath, (unsigned int)p.failed,
+	    (unsigned int)m->file_refused, (unsigned int)p.written,
+	    (unsigned int)p.fallback);
 	return n;
 }
 
@@ -601,10 +872,16 @@ static void beat_detail(char *out, size_t cap, const struct XiMmuStats *m)
 	n += beat_swap(out + n, cap - n, m, &was);
 	n += n < cap ? beat_clean(out + n, cap - n, m, &was) : 0;
 	n += n < cap ? beat_freed(out + n, cap - n, m, &was) : 0;
+	n += n < cap ? beat_filepages(out + n, cap - n, m, &was) : 0;
 	was = *m;
 	n += n < cap ? beat_card(out + n, cap - n) : 0;
 	n += n < cap ? beat_files(out + n, cap - n) : 0;
+	n += n < cap ? beat_loader(out + n, cap - n) : 0;
+	n += n < cap ? beat_fetch(out + n, cap - n) : 0;
 	n += n < cap ? beat_sleeps(out + n, cap - n) : 0;
+	n += n < cap ? beat_gheap(out + n, cap - n) : 0;
+	n += n < cap ? beat_code(out + n, cap - n) : 0;
+	log_heap_sites();
 	xi_wii_logbehind_text(lb, sizeof(lb));
 	if (!strncmp(lb, "log behind:", 11) && n < cap)
 		snprintf(out + n, cap - n, "; %s", lb);
@@ -839,6 +1116,7 @@ static void heap_lines(u64 secs, const struct XiHeapRoom *hr)
 		if (!strncmp(t, ", ", 2))
 			t += 2;
 		beat_side(hl);
+		beat_queue(hl);
 		n = snprintf(hl, sizeof(hl), "[heap] owners (more): ");
 	}
 	stack_lines(&ss, hl, sizeof(hl));
@@ -936,6 +1214,7 @@ static void heartbeat(u64 secs)
  */
 static struct {
 	long at, secs;
+	int zone;
 	uint32_t hz;
 	/* 0 not asked or done, 1 waiting, 2 running */
 	int state;
@@ -973,6 +1252,7 @@ static int profile_ring(void)
 static void profile_init(void)
 {
 	const char *e = getenv("FFXI_WII_PROFILE");
+	const char *zone = getenv("FFXI_WII_PROFILE_ZONE");
 	long at = 0, secs = 20, hz = 500;
 
 	if (!e || !*e)
@@ -981,6 +1261,7 @@ static void profile_init(void)
 	    hz <= 0 || hz > 5000)
 		return;
 	g_prof.at = at;
+	g_prof.zone = zone ? atoi(zone) : 0;
 	g_prof.secs = secs;
 	g_prof.hz = (uint32_t)hz;
 	g_prof.state = 1;
@@ -1038,6 +1319,12 @@ static void profile_tick(u64 secs)
 	if (g_prof.state == 1 && g_prof.lazy &&
 	    (xi_mmu_ready() || (long)secs >= g_prof.at) && !profile_ring())
 		return;
+	if (g_prof.state == 1 && g_prof.zone) {
+		if (xi_zone_visible() != g_prof.zone)
+			return;
+		g_prof.at += (long)secs;
+		g_prof.zone = 0;
+	}
 	if (g_prof.state == 1 && (long)secs >= g_prof.at) {
 		r = wl_profile_start(&g_prof.ring, g_prof.hz);
 		xi_logf("profile: %s at %us, %ld s at %u Hz",
@@ -1234,14 +1521,16 @@ static void *watchdog(void *arg)
 		if (fr != mark_frames) {
 			mark_frames = fr;
 			mark_since = now;
-		} else if (mark && ticks_to_millisecs(now - mark_since) >=
-					   LOADMARK_MS) {
+		} else if (mark && !xi_load_up() &&
+			   ticks_to_millisecs(now - mark_since) >=
+				   LOADMARK_MS) {
 			load_mark((uint32_t)(ticks_to_millisecs(now) / 250u) &
 				  3u);
 		}
 		if (ticks_to_millisecs(now - beat) >= 5000) {
 			beat = now;
 			heartbeat(ticks_to_secs(beat - start));
+			xi_play_profile_beat(g_host_thread);
 		}
 		/* Under the game's own reads' lock (pads_wii.c). */
 		if (scan)
@@ -1402,6 +1691,25 @@ static uint32_t env_u32(const char *name, uint32_t def)
 	return e && atoi(e) > 0 ? (uint32_t)atoi(e) : def;
 }
 
+/*
+ * FFXI_WII_FILEPAGES=1: a DAT read into guest memory of FFXI_WII_FILEPAGES_KB
+ * (1024) or more maps its whole pages to the file. The pager reads them on
+ * first touch, FFXI_WII_FILEAHEAD (64) pages a read, and drops them unwritten
+ * while they are unchanged, so a zone's DAT never goes to the swap file.
+ */
+static void file_pages_setup(void)
+{
+	const char *on = getenv("FFXI_WII_FILEPAGES");
+	uint32_t kb = env_u32("FFXI_WII_FILEPAGES_KB", 1024u);
+	uint32_t ahead = env_u32("FFXI_WII_FILEAHEAD", 64u);
+
+	if (!on || strcmp(on, "1"))
+		return;
+	plat_wii_file_pages(kb, ahead);
+	xi_logf("File pages: DAT reads of %u KB or more are read by the pager on first touch, %u pages a read",
+		(unsigned int)kb, (unsigned int)ahead);
+}
+
 static void dat_setup(void)
 {
 	static const struct PlatWiiDirect ops = { dat_open, dat_read,
@@ -1411,6 +1719,7 @@ static void dat_setup(void)
 	const char *ck = getenv("FFXI_WII_DATCHECK");
 	uint32_t cmd_kb, bounce, n, check;
 
+	file_pages_setup();
 	if (!on || strcmp(on, "1")) {
 		xi_logf("DAT reads: through libfat (FFXI_WII_DATDIRECT=1: sector-direct)");
 		return;
@@ -1604,12 +1913,8 @@ int main(int argc, char **argv)
 	wl_start();
 	xi_arm_crash_capture(argc, argv);
 	cpu_tune(argc, argv);
-	/*
-	 * WiiConnect24 stopped before the network comes up: its requests
-	 * would share IOS's network with the game's for the whole run.
-	 */
-	net_wc24cleanup();
 	xi_wii_start(argc, argv, "host64");
+	xi_crash_dump_install();
 	devoptab_list[STD_ERR] = &g_err_tab;
 	if (g_tune_text[0])
 		xi_logf("%s", g_tune_text);
@@ -1629,6 +1934,11 @@ int main(int argc, char **argv)
 	hwcount_setup();
 	hitclock_setup();
 	/* Up before the game's first socket. libogc's net_init can hang. */
+	if (xi_wii_screen()) {
+		puts("Starting the network");
+		fflush(stdout);
+	}
+	xi_load_step(XI_LOAD_NET, NULL);
 	r = xi_wii_net_up(60000);
 	xi_logf("network: %s (%d)", r < 0 ? "not up" : "up", r);
 	SYS_SetResetCallback(on_reset);
@@ -1640,6 +1950,20 @@ int main(int argc, char **argv)
 	if (pthread_create(&w, NULL, watchdog, NULL) == 0) {
 		xi_wii_set_fatal_hook(on_fatal);
 		xi_logf("way out: Reset, HOME, Start, or FFXI_WII_TIMEOUT");
+	}
+	if (env_is("FFXI_WII_BOOT_TEST", '1')) {
+		/* Give the PC time to connect before closing the log. */
+		for (int i = 0; i < 100 && xi_net_stream_active(); i++) {
+			struct XiNetStreamStats stats;
+
+			xi_net_stream_stats(&stats);
+			if (stats.connects)
+				break;
+			usleep(100000);
+		}
+		xi_logf("Startup test complete");
+		xi_wii_finish(r < 0, 0);
+		return r < 0;
 	}
 	/* Before the pager test too: its reader reads a .dat the game's way. */
 	dat_setup();

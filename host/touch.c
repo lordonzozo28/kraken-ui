@@ -63,6 +63,11 @@
 #include "fu_matte_strip.h" /* (matte) the strip turned: one picture from the plate's parts */
 #include "fu_matte_stick.h" /* (matte) a stick drawn in layers */
 #include "fu_matte.h" /* (matte) the matte black pad: the concept's plate, its places */
+#include "addons/host.h"
+#include "mods/mods.h"
+#include "svc/events.h"
+#include "svc/keys.h"
+#include "touch.h"
 #include "fu_skins.h" /* (hot-strip) job pad skins off by default: the strip's backdrop Full UI's glass */
 #ifdef FFXI_IOS
 #include "ios_compose.h" /* (round 17) Full UI's native compose bar */
@@ -104,6 +109,8 @@ enum {
 	SWIPE_NS = 800000000,
 	TAP_NS = 250000000, /* a tap lifts within this */
 	TAP_MOVE = 10, /* and moves less than this many points */
+	FLICK_NS = 300000000, /* a swipe lifts within this */
+	FLICK = 80, /* and moves at least this many points across */
 	KEY_MS = 80,
 	CLICK_MS = 50,
 	STICK = 58, /* the left stick's base, radius in points */
@@ -160,6 +167,7 @@ enum Ctl {
 	C_FDISC, /* landscape B: a thumb on a disc's rim, its button held (ox: the button; group: 0 left, 1 right) */
 	C_PPINCH, /* (fullui-map) two fingers on a page that asks for a pinch (the Map page): xi_panel_pinch_set */
 	C_KRAKEN, /* (hot-host) Touch Controller entered from Touch: a tap, Touch again (fu_kraken.h) */
+	C_MOD, /* a finger a mod took (host/mods) */
 };
 
 /* the groups that move together when the layout is edited */
@@ -269,6 +277,10 @@ static int
 	g_run_addon; /* Run's press went to the addon that runs (xi.panel.utility's run), not the game */
 
 static int g_editing; /* the layout is being edited (the toggle held) */
+/* asked for from any thread, done on the game's thread (touch_frame) */
+static SDL_AtomicInt g_ask_arrange;
+static int g_swipe; /* a swipe for the game's frame to raise: 1, -1 or 0 */
+
 static int pre_hidden(void)
 {
 	return modern_pregame() && !g_pre_pad && !g_editing;
@@ -885,6 +897,9 @@ static const char *macro_label(int n)
  * it L2 L1, Create, Chat (the chat line, with iOS's keyboard), Options and R1 R2; then the D-pad on
  * the left and the face buttons on the right with the two sticks between them, the move stick and the
  * camera's, Target above them. foot is the safe area's foot, py the panel's top, in points. */
+static int g_matte; /* the portrait pad is laid out on the plate */
+static float
+	g_stick_zone; /* (matte) a thumb starts a stick this close to its well's centre, points */
 #ifdef FFXI_IOS
 /* (matte) the matte black pad (fu_matte.h): the look is on, no job skin over it, the pad drawn with its pictures */
 int xi_gui_pad_skins(int set);
@@ -894,8 +909,6 @@ void xi_panel_set_backing(const unsigned char *rgba, int w, int h); /* gui.cpp: 
 static int g_mstrip; /* (matte) the strip laid out in the matte look */
 static float g_mwell; /* its stick well's half-size, points */
 void ios_pad_plate(float band_rows); /* ios_main.c: the plate's picture for a band this many of its rows tall */
-static int g_matte; /* the portrait pad is laid out on the plate */
-static float g_stick_zone; /* (matte) a thumb starts a stick this close to its well's centre, points */
 static float g_full_w, g_full_h; /* the window, whole: the plate fills its width and stands on its real foot */
 void xi_panel_set_plate(float band_rows);
 void xi_panel_set_tabs(int show); /* gui.cpp: the band's tab row (matte: none) */
@@ -2245,8 +2258,21 @@ static int group_at(float x, float y)
 	return dx * dx + dy * dy <= STICK * STICK ? G_STICK : G_NONE;
 }
 
+/* 1 while a mod's sheet (host/mods) is over the controls. */
+static int covered(void)
+{
+	return !g_editing && mods_sheet_up();
+}
+
+float touch_corner(void)
+{
+	return 0;
+}
+
 static int hit(float x, float y)
 {
+	if (covered())
+		return -1;
 	for (int d = 0; d < 2;
 	     ++d) /* on a disc: the button in that direction */
 	{
@@ -3072,6 +3098,18 @@ static int on_game(float y)
 	return g_panel_top <= 0.0f || y < g_panel_top;
 }
 
+/* A finger at x, y (points) for the mods. 1 if a mod has it. */
+static int mod_pointer(SDL_FingerID id, int phase, float x, float y)
+{
+	int ww = 0, wh = 0;
+	float ux, uy;
+
+	if (!g_win || !SDL_GetWindowSize(g_win, &ww, &wh))
+		return 0;
+	xi_window_to_ui(x * g_scale, y * g_scale, ww, wh, &ux, &uy);
+	return mods_pointer((int)(id & 0x7FFFFFFF), phase, ux, uy);
+}
+
 static void finger_down(const SDL_TouchFingerEvent *e, float x, float y, int w,
 			int h)
 {
@@ -3079,6 +3117,11 @@ static void finger_down(const SDL_TouchFingerEvent *e, float x, float y, int w,
 	if (!f)
 		return;
 	int i = hit(x, y);
+	if (!g_editing && mod_pointer(e->fingerID, MOD_DOWN, x, y)) {
+		*f = (Finger){ e->fingerID, -1,		  C_MOD, x, y, x,
+			       y,	    e->timestamp, 0,	 0, 0 };
+		return;
+	}
 	*f =
 		(Finger){ e->fingerID,	i, C_NONE, x, y, x, y,
 			  e->timestamp, 0, 0,	   0 };
@@ -3244,6 +3287,10 @@ static void finger_down(const SDL_TouchFingerEvent *e, float x, float y, int w,
 static void finger_moved(Finger *f, float x, float y)
 {
 	f->x = x, f->y = y;
+	if (f->what == C_MOD) {
+		mod_pointer(f->id, MOD_MOVE, x, y);
+		return;
+	}
 	if (f->what ==
 	    C_FDISC) /* layout B: a rim button stays that button, wherever the finger slides */
 		return;
@@ -3283,6 +3330,14 @@ static void finger_up_row(const SDL_TouchFingerEvent *e, Finger *f, float x,
 static void finger_up(const SDL_TouchFingerEvent *e, Finger *f, float x,
 		      float y)
 {
+	if (f->what == C_MOD) {
+		mod_pointer(f->id,
+			    e->type == SDL_EVENT_FINGER_CANCELED ? MOD_CANCEL :
+								   MOD_UP,
+			    x, y);
+		memset(f, 0, sizeof(*f));
+		return;
+	}
 	if (f->what ==
 	    C_PPINCH) /* (fullui-map) the pinch ends: the press let go, the other finger does nothing more */
 	{
@@ -3534,6 +3589,10 @@ static void finger_up_row(const SDL_TouchFingerEvent *e, Finger *f, float x,
 			   C_STICK)) /* (strip: a tap on the stick's zone, nothing) */
 		click(e->windowID, x,
 		      y); /* a tap on the game: its menus, its targets */
+	else if (f->what == C_LOOK && f->group != 1 &&
+		 e->timestamp - f->t0 < FLICK_NS && fabsf(x - f->x0) >= FLICK &&
+		 fabsf(x - f->x0) > 2 * fabsf(y - f->y0))
+		g_swipe = x > f->x0 ? 1 : -1; /* off the sticks: a swipe */
 	memset(f, 0, sizeof *f);
 	sticks();
 }
@@ -5080,9 +5139,24 @@ static void fu_type_watch(void)
 
 /* Each frame of the game (host64's present hook): laid out again twice a second (the window may
  * have turned), drawn every frame */
+/* A swipe to the mods, on the game's thread. */
+static void raise_swipe(int dir)
+{
+	struct xi_event e = { .name = "swipe", .x = dir };
+
+	if (xi_any_listens("swipe"))
+		xi_raise(&e);
+}
+
+void touch_arrange(void)
+{
+	SDL_SetAtomicInt(&g_ask_arrange, 1);
+}
+
 void touch_frame(int in_game)
 {
 	static int frames, had_pages = -1;
+	int swipe;
 	(void)in_game;
 	SDL_AddAtomicInt(&g_frames, 1);
 #ifdef __ANDROID__
@@ -5136,6 +5210,8 @@ void touch_frame(int in_game)
 	fu_type_watch();
 	static int had_laptop = -1;
 	SDL_LockMutex(g_lock);
+	if (SDL_SetAtomicInt(&g_ask_arrange, 0))
+		g_editing = 1, g_hidden = 0;
 	int ww = 0, wh = 0;
 	int lap = g_win && window_points(g_win, &ww, &wh) &&
 		  display_fit_laptop(ww, wh); /* folded or opened: again */
@@ -5170,7 +5246,11 @@ void touch_frame(int in_game)
 #endif
 	} else
 		draw();
+	swipe = g_swipe;
+	g_swipe = 0;
 	SDL_UnlockMutex(g_lock);
+	if (swipe)
+		raise_swipe(swipe);
 #ifdef FFXI_IOS
 	if (frames % 600 ==
 	    0) /* log guest memory vs the 2 GB window (gwin.c) */

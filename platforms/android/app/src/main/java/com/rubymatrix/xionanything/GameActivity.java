@@ -17,6 +17,7 @@ import android.graphics.Bitmap;
 import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.LightingColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -31,6 +32,8 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -56,6 +59,7 @@ import javax.crypto.spec.GCMParameterSpec;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLControllerManager;
+import org.libsdl.app.SDLSurface;
 
 /* The app's activity: SDL runs libmain.so (platforms/android/android_main.c) with the arguments from
  * getArguments(). Over the game's surface, Overlay draws the touch controls host/touch.c lays out
@@ -594,9 +598,51 @@ public final class GameActivity extends SDLActivity {
         if (mBrokenLibraries || mLayout == null)
             return;
         KeepAlive.start(this); // connected with the screen off or another app in front
+        /* Without this flag Android keeps a black bar where the navigation bar was, over the game and
+         * the touch controls, until the keyboard opens or the player leaves and comes back. */
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
         overlay = new Overlay(this);
         mLayout.addView(overlay,
                 new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /* SDL's safe area leaves out the back gesture's strips and the navigation bar even while the bar
+     * is hidden, and Android may first report them when the keyboard opens. The picture then shrinks
+     * and stays small. Only a camera cutout covers the game, so SDL gets that inset alone. */
+    @Override
+    protected SDLSurface createSDLSurface(Context context) {
+        return new SDLSurface(context) {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                if (Build.VERSION.SDK_INT >= 30)
+                    super.onApplyWindowInsets(v, new WindowInsets.Builder(insets)
+                            .setInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.systemGestures()
+                                    | WindowInsets.Type.mandatorySystemGestures()
+                                    | WindowInsets.Type.tappableElement(), Insets.NONE)
+                            .build());
+                return insets;
+            }
+        };
+    }
+
+    /* SDL zeroes the insets each time it is told to go full screen, which is whenever the game changes
+     * size. Skip that when it is full screen already, and ask for the insets again after the first. */
+    @Override
+    protected boolean sendCommand(int command, Object data) {
+        if (command != COMMAND_CHANGE_WINDOW_STYLE)
+            return super.sendCommand(command, data);
+        if (mFullscreenModeActive && Integer.valueOf(1).equals(data))
+            return true;
+        boolean sent = super.sendCommand(command, data);
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (mSurface != null)
+                    mSurface.requestApplyInsets();
+            }
+        });
+        return sent;
     }
 
     /* The game's native state cannot start over in the same process, and Android keeps a finished

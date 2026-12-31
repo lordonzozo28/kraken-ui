@@ -95,6 +95,8 @@ uint64_t rt_monotonic_ns(void);
 
 /* The guest lock's yield (release, let a waiter in, reacquire), run at safepoints. */
 void rt_set_yield(void (*yield)(void));
+typedef void (*RtYield)(void);
+RtYield rt_get_yield(void);
 
 /* Called for indirect targets with no translation (imports, mostly). Returns nonzero if handled. */
 typedef int (*RtNativeHandler)(Guest *g, uint32_t target);
@@ -140,6 +142,8 @@ void rt_wrap_remove(GuestFn *slot, GuestFn fn);
 void rt_wrap_next(GuestFn *slot, GuestFn orig, GuestFn self, Guest *g);
 int rt_hook_add(GuestFn *slot, int order, GuestFn fn);
 void rt_hook_remove(GuestFn *slot, GuestFn fn);
+/* Told of each handler added, hook or wrap: turning a mod off removes its. */
+extern void (*rt_site_added)(GuestFn *slot, GuestFn fn, int hook);
 
 #define RT_WRAP(name, order, fn) rt_wrap_add(&rt_wrap_##name, order, fn)
 #define RT_UNWRAP(name, fn) rt_wrap_remove(&rt_wrap_##name, fn)

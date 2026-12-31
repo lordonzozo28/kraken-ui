@@ -63,12 +63,17 @@ const faceUrl = (file) => `${ART}portraits/faces/${encodeURIComponent(file)}`;
 let cfg = null;
 let selected = null; // account id
 let phase = "select"; // select | otp | busy | ready
+const playing = new Set(); // ids of the accounts in the game: several can play at once
 let otpFor = "login"; // what the one-time password is for: login | play
 let readyLine = "";
 let gameDefaults = null;
 let paths = null;
 const installs = {}; // game_path -> install_info
 const runtimes = {}; // game_path -> client_status (the recompiled client's runtime version)
+let wall = { open: false, games: false }; // the window that shows several games (wall.rs)
+const shareable = {}; // account id -> whether its client has that window
+let wallRestart = null; // the account the window asked to start again, until its game runs
+let groupRun = null; // the group being started: { id, left: ids, now: id, at, size, timer }
 const pending = {}; // account id -> passwords typed in the form but not remembered
 
 // --- accounts ---------------------------------------------------------------------------------------
@@ -83,6 +88,13 @@ function paintPortrait(el, a) {
 }
 const kindName = (a) => (isProv(a) ? hook("kindName", a, PROV.label) : preset(a.profile)?.name ?? "Private");
 const sub = (a) => (isProv(a) ? hook("sub", a, a.login || "") : `${a.login || "?"} @ ${a.server || "?"}`);
+// "name · server" in `el`, where only the name stays as the player wrote it
+function nameAndKind(el, a, between) {
+  el.replaceChildren();
+  if (!a) return;
+  const name = Object.assign(document.createElement("span"), { textContent: label(a), translate: false });
+  el.append(name, between, kindName(a));
+}
 // the provider's second password, when its account has one: { label } or null
 const secondPassword = (a) => (isProv(a) ? hook("secondPassword", a, null) : null);
 
@@ -224,12 +236,14 @@ async function renderPivots(a) {
 function render() {
   const a = account();
   renderPivots(a);
-  const signed = phase === "ready";
+  const signed = phase === "ready" || (!!a && playing.has(a.id));
   setWall(wallUrl(a && (a.wallpaper_image || defaultWall(a))));
 
   // title row
   $("#settings-pill").hidden = !a;
   $("#look-tools").hidden = !a;
+  $("#game-update-pill").hidden = !canUpdateGame(a);
+  $("#game-update-pill").disabled = phase === "busy";
   notify("render", a, signed);
 
   // the picker
@@ -251,6 +265,7 @@ function render() {
     b.dataset.id = x.id;
     paintPortrait(b, x);
     b.title = label(x);
+    b.translate = false; // a player's own name
     b.addEventListener("click", () => picking && pick(x.id));
     b.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -283,13 +298,18 @@ function render() {
   }
   moveCards(row, was);
   renderList(a);
-  $("#acct-label").textContent = a ? label(a) : "Welcome";
+  renderGroups();
+  renderWall(a);
+  $("#acct-label").textContent = a ? label(a) : t("Welcome");
   $("#acct-edit").hidden = !a || phase === "busy";
   $("#acct-kind").textContent = a ? kindName(a) : "";
   $("#acct-sub").textContent = a ? sub(a) : "Add an account to sign in";
 
   // an install for the first account shows its progress before any account exists
   $("#no-accounts").hidden = !!a || phase === "busy";
+  // the Settings page needs an account, so the first start has its own language picker
+  $("#welcome-language").hidden = !!a;
+  if (!a) $("#welcome-language .pick").replaceChildren(languageSelect(render));
   setShown($("#phase-select"), !!(a && phase === "select"));
   setShown($("#phase-otp"), !!(a && phase === "otp"));
   setShown($("#phase-busy"), phase === "busy");
@@ -311,7 +331,7 @@ const COG_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 5.2a2.8
 function renderList(a) {
   const list = $("#acct-list");
   // a click only moves the band: the rows are rebuilt when an account itself changed
-  const sig = cfg.accounts.map((x) => [x.id, label(x), x.portrait, kindName(x)].join("|")).join("\n");
+  const sig = cfg.accounts.map((x) => [x.id, label(x), x.portrait, kindName(x), playing.has(x.id)].join("|")).join("\n");
   const same = list.dataset.sig === sig;
   list.dataset.sig = sig;
   if (same) for (const r of list.children) r.classList.toggle("on", r.dataset.id === selected);
@@ -330,7 +350,14 @@ function renderList(a) {
       disc.classList.add("face");
     }
     r.querySelector("b").textContent = label(x);
+    r.querySelector("b").translate = false;
     r.querySelector("small").textContent = kindName(x) || sub(x);
+    if (playing.has(x.id)) {
+      const on = document.createElement("span");
+      on.className = "acct-playing";
+      on.textContent = "Playing";
+      r.append(on);
+    }
     r.addEventListener("click", () => {
       if (phase !== "select") return;
       for (const o of list.children) o.classList.toggle("on", o === r);
@@ -342,7 +369,7 @@ function renderList(a) {
     });
     // a double click or Enter signs in
     const signIn = () => {
-      if (phase !== "select") return;
+      if (phase !== "select" || playing.has(x.id)) return;
       if (x.id !== selected) pick(x.id);
       $("#acct-signin").click();
     };
@@ -366,11 +393,19 @@ function renderList(a) {
     list.append(r);
   }
   $("#acct-add").hidden = false;
-  $("#acct-signin").hidden = !a || phase !== "select";
+  $("#acct-signin").hidden = !a || phase !== "select" || playing.has(a.id);
   $("#acct-edit-btn").hidden = !a || phase !== "select";
-  $("#dlg-sub").textContent = a ? `${label(a)} · ${kindName(a)}` : "";
-  $("#otp-sub").textContent = a ? `${label(a)} · ${kindName(a)}` : "";
-  $("#ready-who").textContent = a ? `${label(a)} on ${kindName(a)}` : "";
+  nameAndKind($("#dlg-sub"), a, " · ");
+  nameAndKind($("#otp-sub"), a, " · ");
+  nameAndKind($("#ready-who"), a, " on ");
+}
+
+// "Show all games in one window", for two accounts or more. Its button opens the window again after
+// it was closed: the games left it for windows of their own.
+function renderWall(a) {
+  $("#one-window").hidden = !IS_MAC || cfg.accounts.length < 2 || !a || !(shareable[a.id] || wall.games);
+  $("#one-window-on").checked = !!cfg.one_window;
+  $("#one-window-open").hidden = wall.open || !wall.games;
 }
 
 function renderSelect(a) {
@@ -404,6 +439,7 @@ function renderStatus(a) {
   let text = "";
   if (!a) text = "No account";
   else if (phase === "busy") text = $("#busy-title").textContent;
+  else if (playing.has(a.id)) text = "Playing";
   else if (phase === "ready") text = "Signed in · " + (isProv(a) ? hook("statusText", a, PROV.label) : a.server);
   else text = isProv(a) ? hook("statusText", a, PROV.label) : a.server || "No server";
   dot.className = "dot " + (phase === "busy" ? "dot-warn" : "dot-ok");
@@ -436,6 +472,7 @@ async function refreshInstall(a) {
   // what was read last time shows at once; the hash of the game's files is read in the background
   const path = a.game_path;
   installs[path] = await invoke("install_info", { gamePath: path });
+  if (IS_MAC) shareable[a.id] = await invoke("wall_supported", { accountId: a.id }).catch(() => false);
   render();
   // may ask GitHub for main's runtime.json, so it fills in after
   runtimes[a.game_path] = await invoke("client_status", { gamePath: a.game_path }).catch(() => undefined);
@@ -451,8 +488,15 @@ window.addEventListener("focus", () => {
   refreshInstall(account());
 });
 
+// The provider lets the session go, unless it holds only one and an account is in the game on it
+function leave() {
+  if (PROV.manifest?.sessions === "many" || !cfg.accounts.some((x) => isProv(x) && playing.has(x.id))) notify("leave");
+}
+
 async function pick(id) {
-  if (phase === "ready" && id !== selected) notify("leave"); // another account: its session goes
+  if (phase === "ready" && id !== selected) leave(); // another account: its session goes
+  if (wallRestart && id !== wallRestart) restartFailed(wallRestart, false);
+  if (groupRun && id !== groupRun.now) groupRun = null; // the player chose another account
   if (id !== selected) replay($(".who"), "swap");
   selected = id;
   phase = "select";
@@ -469,7 +513,7 @@ function busy(title, line) {
   allowCancel(false);
   phase = "busy";
   $("#busy-title").textContent = title;
-  $("#busy-right").textContent = "";
+  $("#busy-right").textContent = groupRun ? `${groupRun.at} of ${groupRun.size}` : "";
   $("#busy-line").textContent = line || "";
   showUpdate(null);
   render();
@@ -483,7 +527,7 @@ function allowCancel(on) {
 }
 $("#busy-cancel").addEventListener("click", () => {
   $("#busy-cancel").disabled = true;
-  $("#busy-line").textContent = "Stopping and removing the files…";
+  $("#busy-line").textContent = updatingGame ? "Stopping…" : "Stopping and removing the files…";
   invoke("install_cancel", { id: null });
 });
 
@@ -504,6 +548,36 @@ function showUpdate(p) {
   $("#update-bar").style.width = (p.to_download ? pct(p.downloaded, p.to_download) : pct(p.updated, p.to_update)) + "%";
   $("#busy-right").textContent = updating && p.to_download ? Math.floor(pct(p.downloaded, p.to_download)) + "%" : "";
 }
+
+// "Update game": the selected account's install, brought up to date from PlayOnline (game-update.js)
+let updatingGame = false;
+$("#game-update-pill").addEventListener("click", async () => {
+  const a = account();
+  if (!canUpdateGame(a) || phase === "busy") return;
+  const back = phase;
+  setError("");
+  setShown($("#sheet"), false);
+  busy("Checking for updates", "Asking PlayOnline for the newest version");
+  try {
+    const c = await invoke("game_update_check", { accountId: a.id });
+    const others = cfg.accounts.filter((x) => x !== a && x.game_path === a.game_path);
+    if (c.current) {
+      toast(`The game files are up to date (${c.installed}).`, { kind: "ok" });
+    } else if (await dialog.ask(updateQuestion(a, c, others), { title: t("Update game"), kind: "info", okLabel: t("Update"), cancelLabel: t("Cancel") })) {
+      updatingGame = true;
+      busy("Updating FINAL FANTASY XI", "");
+      const version = await invoke("game_update", { accountId: a.id });
+      toast(`The game files are up to date (${version}).`, { kind: "ok" });
+    }
+  } catch (err) {
+    if (err === "Stopped.") toast("The update stopped before it was done. Update again before you play.");
+    else setError(String(err));
+  }
+  updatingGame = false;
+  phase = back;
+  render();
+  refreshInstall(a);
+});
 
 // the passwords to send: typed on the home screen, else typed in the form this run, else "" (the
 // keychain's, on the Rust side)
@@ -539,6 +613,8 @@ async function signIn(otp) {
   } catch (err) {
     phase = "select";
     setError(String(err));
+    restartFailed(a.id);
+    if (groupFailed(a, String(err))) return;
   }
   $("#ask-password").value = "";
   $("#ask-second-password").value = "";
@@ -561,8 +637,190 @@ async function play(otp) {
     phase = "ready";
     setError(String(err));
     render();
+    restartFailed(a.id);
+    groupFailed(a, String(err));
   }
 }
+
+// --- groups: accounts that start together -----------------------------------------------------------
+const members = (g) => cfg.accounts.filter((x) => g.accounts.includes(x.id));
+
+function renderGroups() {
+  $("#groups").hidden = cfg.accounts.length < 2;
+  $("#groups-hint").hidden = cfg.groups.length > 0;
+  $("#group-list").replaceChildren(...cfg.groups.map((g) => {
+    const row = document.createElement("div");
+    row.className = "group-row";
+    row.innerHTML = '<span class="group-text"><b translate="no"></b><small translate="no"></small></span><button type="button" class="button">Edit</button><button type="button" class="button primary">Play</button>';
+    row.querySelector("b").textContent = g.name;
+    const text = row.querySelector("small");
+    text.textContent = members(g).map(label).join(", ");
+    const [edit, start] = row.querySelectorAll("button");
+    edit.addEventListener("click", () => openGroup(g));
+    const loading = groupRun?.id === g.id && phase === "select" && cfg.accounts.find((x) => x.id === groupRun.now && playing.has(x.id));
+    if (loading) {
+      text.translate = true;
+      text.textContent = `Waiting for ${label(loading)} to load, ${groupRun.at} of ${groupRun.size}`;
+      start.textContent = "Stop";
+      start.addEventListener("click", stopGroup);
+      return row;
+    }
+    start.disabled = phase !== "select" || !!groupRun || members(g).every((x) => playing.has(x.id));
+    start.addEventListener("click", () => playGroup(g));
+    return row;
+  }));
+}
+
+// One game starts at a time, each once the one before it has loaded, as several loading at once
+// slow each other down. A game that never says so holds the rest up for a minute. The launcher stops to ask for a
+// password or a code it does not have. An account that fails is named, and the rest still start.
+function playGroup(g) {
+  if (phase !== "select" || groupRun) return;
+  const left = members(g).map((x) => x.id).filter((id) => !playing.has(id));
+  groupRun = { id: g.id, left, now: null, at: 0, size: left.length };
+  nextInGroup();
+}
+async function nextInGroup() {
+  const run = groupRun;
+  if (!run || run.now || phase === "busy") return;
+  const id = run.left.shift();
+  if (!id) return stopGroup();
+  run.at++;
+  if (playing.has(id) || !cfg.accounts.some((x) => x.id === id)) return nextInGroup();
+  run.now = id;
+  await pick(id);
+  if (groupRun !== run || phase !== "select") return;
+  if (account().otp_required || !$("#ask-passwords").hidden) invoke("show_launcher");
+  $("#acct-signin").click();
+}
+const LOAD_LIMIT = 60000;
+// The games already started play on.
+function stopGroup() {
+  groupRun = null;
+  renderGroups();
+  nextRestart();
+}
+function groupStarted(id) {
+  if (groupRun?.now !== id) return;
+  clearTimeout(groupRun.timer);
+  groupRun.timer = setTimeout(groupLoaded, LOAD_LIMIT, id, groupRun);
+  if (!groupRun.left.length) groupLoaded(id);
+  else renderGroups();
+}
+function groupLoaded(id, run = groupRun) {
+  if (!run || run !== groupRun || run.now !== id) return;
+  clearTimeout(run.timer);
+  run.now = null;
+  nextInGroup();
+}
+// True when the account was starting with its group. Its error gets a toast of its own, as the next
+// account's start clears the home screen's.
+function groupFailed(a, message) {
+  if (groupRun?.now !== a.id) return false;
+  setError("");
+  toast(`${label(a)}: ${message}`, { kind: "error", key: "group-" + a.id });
+  phase = "select";
+  render();
+  groupLoaded(a.id);
+  return true;
+}
+
+let groupEdited = null; // the group in the dialog; null for a new one
+function openGroup(g) {
+  if (phase !== "select") return;
+  groupEdited = g;
+  $("#group-name").value = g?.name ?? "";
+  $("#group-name").placeholder = t(`Group ${cfg.groups.length + 1}`);
+  $("#group-delete").hidden = !g;
+  $("#group-accounts").replaceChildren(...cfg.accounts.map((x) => {
+    const row = document.createElement("label");
+    row.innerHTML = '<input type="checkbox"><span class="group-text"><b translate="no"></b><small></small></span>';
+    row.querySelector("input").value = x.id;
+    row.querySelector("input").checked = !!g?.accounts.includes(x.id);
+    row.querySelector("b").textContent = label(x);
+    row.querySelector("small").textContent = kindName(x) || sub(x);
+    return row;
+  }));
+  checkGroup();
+  openSheet("group");
+}
+const ticked = () => [...document.querySelectorAll("#group-accounts input:checked")].map((i) => i.value);
+function checkGroup() {
+  $("#group-save").disabled = ticked().length < 2;
+}
+$("#group-add").addEventListener("click", () => openGroup(null));
+$("#group-accounts").addEventListener("change", checkGroup);
+$("#group-cancel").addEventListener("click", closeSheet);
+$("#sheet-group").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (ticked().length < 2) return;
+  const g = groupEdited ?? { id: newId() };
+  g.name = $("#group-name").value.trim() || g.name || $("#group-name").placeholder;
+  g.accounts = ticked();
+  if (!groupEdited) cfg.groups.push(g);
+  await save();
+  closeSheet();
+});
+$("#group-delete").addEventListener("click", async () => {
+  cfg.groups = cfg.groups.filter((g) => g !== groupEdited);
+  await save();
+  closeSheet();
+});
+
+// --- one window for several games (wall.rs) ---------------------------------------------------------
+$("#one-window-on").addEventListener("change", async (e) => {
+  cfg.one_window = e.target.checked;
+  await save();
+});
+$("#one-window-open").addEventListener("click", () => invoke("wall_open").catch((err) => setError(String(err))));
+listen("wall-state", ({ payload }) => {
+  wall = payload;
+  render();
+});
+
+// The player closed the window, which closes its games. The rest of a group does not start, and
+// the account that is signing in closes as soon as its game runs.
+let closeOnStart = null;
+listen("wall-closed", () => {
+  const id = groupRun?.now ?? wallRestart;
+  if (id && !playing.has(id)) closeOnStart = id;
+  restarts.length = 0;
+  wallRestart = null;
+  stopGroup();
+});
+
+// Restart on a game's tile there: it starts as from here, once its old game is over and nothing else
+// is starting. The launcher comes forward only when it needs a password or a code.
+const restarts = [];
+listen("wall-restart", ({ payload: id }) => {
+  if (!restarts.includes(id)) restarts.push(id);
+  if (wallRestart === id && phase !== "busy") wallRestart = null; // its password or code never came
+  nextRestart();
+});
+async function nextRestart() {
+  const id = restarts[0];
+  if (!id || phase === "busy" || wallRestart || groupRun || playing.has(id)) return;
+  restarts.shift();
+  if (!cfg.accounts.some((x) => x.id === id)) return;
+  wallRestart = id;
+  await pick(id);
+  if (wallRestart !== id || phase !== "select") return;
+  if (account().otp_required || !$("#ask-passwords").hidden) {
+    closeSheet();
+    invoke("show_launcher");
+  }
+  $("#acct-signin").click();
+}
+function restartFailed(id, show = true) {
+  if (wallRestart !== id) return;
+  wallRestart = null;
+  invoke("wall_failed", { accountId: id });
+  if (show) invoke("show_launcher");
+}
+for (const b of ["#select-cancel", "#otp-cancel", "#sign-out"]) $(b).addEventListener("click", () => {
+  groupRun = null;
+  restartFailed(wallRestart, false);
+});
 
 function startOtp(purpose) {
   otpFor = purpose;
@@ -599,7 +857,7 @@ $("#otp-cancel").addEventListener("click", () => {
 
 $("#play").addEventListener("click", () => (account().otp_required ? startOtp("play") : play("")));
 $("#sign-out").addEventListener("click", () => {
-  notify("leave");
+  leave();
   phase = "select";
   setError("");
   render();
@@ -608,28 +866,48 @@ $("#first-account").addEventListener("click", () => openEdit(null));
 
 // progress from the Rust side: the version check, an update, the sign-in, the game
 listen("game-state", ({ payload }) => {
-  const a = account();
+  // the provider's own reports name no account: they are the one starting, which is selected
+  const id = payload.account_id ?? selected;
+  const a = cfg.accounts.find((x) => x.id === id);
   if (!a) return;
+  const played = playing.has(id);
   if (payload.state === "updating") {
+    if (phase !== "busy") return; // a last report after the update ended
     // an update in progress keeps its bars; only the line under them changes
-    if (phase === "busy" && !$("#busy-update").hidden) $("#busy-line").textContent = payload.message;
+    if (updatingGame && $("#busy-cancel").disabled) return; // stopping
+    if (!$("#busy-update").hidden) $("#busy-line").textContent = payload.message;
     else busy("Updating FINAL FANTASY XI", payload.message);
   } else if (payload.state === "signing-in") {
     busy(payload.message, "");
   } else if (payload.state === "installing") {
     if (phase !== "busy") busy("Installing the client", payload.message); // the bars follow install-progress
   } else if (payload.state === "running") {
-    busy(payload.message, "The launcher steps aside while the game runs");
-  } else if (payload.state === "exited") {
+    playing.add(id);
+    if (closeOnStart === id) invoke("stop", { accountId: id });
+    closeOnStart = null;
+    if (wallRestart === id) wallRestart = null;
     phase = "select";
+    render();
+    groupStarted(id);
+  } else if (payload.state === "exited") {
+    playing.delete(id);
+    if (wallRestart === id) wallRestart = null;
+    if (!played) phase = "select"; // else the home screen may be on another account
     readyLine = payload.message;
     render();
+    groupLoaded(id);
     refreshInstall(a); // Play may have rebuilt the client
   } else if (payload.state === "error") {
-    phase = "ready";
-    setError(payload.message);
+    playing.delete(id);
+    if (!played) phase = "ready";
+    if (!played) restartFailed(id);
+    setError(cfg.accounts.length > 1 ? `${label(a)}: ${payload.message}` : payload.message);
     render();
+    groupFailed(a, payload.message);
+  } else if (payload.state === "loaded") {
+    groupLoaded(id);
   }
+  nextRestart();
 });
 
 // --- the window's own buttons (no native frame outside macOS) -----------------------------------------
@@ -642,7 +920,9 @@ listen("game-state", ({ payload }) => {
 
 listen("update-progress", ({ payload }) => {
   if (phase !== "busy") return;
-  allowCancel(false);
+  if (updatingGame && $("#busy-cancel").disabled) return; // stopping
+  // the provider can stop between files, once it is downloading them
+  allowCancel(updatingGame && payload.updated < payload.to_update);
   $("#busy-title").textContent = "Updating FINAL FANTASY XI";
   $("#busy-line").textContent = payload.message;
   barLabels("Checking files", "Updating files");
@@ -704,10 +984,12 @@ document.addEventListener("keydown", (e) => {
 // saved without it).
 async function deleteAccount(id) {
   const a = cfg.accounts.find((x) => x.id === id);
-  if (!a) return;
-  const sure = await dialog.ask(`Delete ${label(a)}? Its stored passwords go too.`, { title: "Delete account", kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" });
+  if (!a || playing.has(id)) return;
+  const sure = await dialog.ask(t(`Delete ${label(a)}? Its stored passwords go too.`), { title: t("Delete account"), kind: "warning", okLabel: t("Delete"), cancelLabel: t("Cancel") });
   if (!sure) return;
   cfg.accounts = cfg.accounts.filter((x) => x.id !== id);
+  for (const g of cfg.groups) g.accounts = g.accounts.filter((x) => x !== id);
+  cfg.groups = cfg.groups.filter((g) => g.accounts.length);
   delete pending[id];
   await save();
   closeSheet();
@@ -724,6 +1006,13 @@ async function moveAccount(id, by) {
   render();
 }
 
+async function closeGame(id) {
+  const a = cfg.accounts.find((x) => x.id === id);
+  if (!a) return;
+  const sure = await dialog.ask(t(`Close ${label(a)}'s game now? The character stays in the world for a while, as after a lost connection.`), { title: t("Close the game"), kind: "warning", okLabel: t("Close"), cancelLabel: t("Cancel") });
+  if (sure) invoke("stop", { accountId: id });
+}
+
 // The cog on an account row: the same actions as the right-click menu, in the themed list.
 function openAcctActions(id, anchor) {
   if (id !== selected) pick(id);
@@ -734,11 +1023,12 @@ function openAcctActions(id, anchor) {
     document.querySelector(`.acct-row[data-id="${id}"]`)?.focus({ preventScroll: false });
   };
   window.openMenu(anchor, [
+    ...(playing.has(id) ? [{ text: "Close the game", run: () => closeGame(id) }] : []),
     { text: "Edit account", run: () => openEdit(id) },
     { text: "Change portrait", run: () => openPortrait() },
     { text: "Move up", disabled: i <= 0, run: () => move(-1) },
     { text: "Move down", disabled: i >= last, run: () => move(1) },
-    { text: "Delete account", danger: true, run: () => deleteAccount(id) },
+    { text: "Delete account", danger: true, disabled: playing.has(id), run: () => deleteAccount(id) },
   ]);
 }
 
@@ -749,6 +1039,8 @@ function openAcctMenu(id, x, y) {
   menuFor = id;
   const m = $("#acct-menu");
   const i = cfg.accounts.findIndex((a) => a.id === id);
+  m.querySelector('[data-op="close"]').hidden = !playing.has(id);
+  m.querySelector('[data-op="delete"]').disabled = playing.has(id);
   m.querySelector('[data-op="earlier"]').disabled = i <= 0;
   m.querySelector('[data-op="later"]').disabled = i >= cfg.accounts.length - 1;
   setShown(m, true);
@@ -767,7 +1059,8 @@ $("#acct-menu").addEventListener("click", (e) => {
   const id = menuFor;
   if (!op || !id) return;
   closeAcctMenu();
-  if (op === "edit") openEdit(id);
+  if (op === "close") closeGame(id);
+  else if (op === "edit") openEdit(id);
   else if (op === "portrait") openPortrait(); // the menu selected its card
   else if (op === "earlier") moveAccount(id, -1);
   else if (op === "later") moveAccount(id, 1);
@@ -795,6 +1088,7 @@ async function openSettings() {
 // the Settings panel has two levels, as in the design: the list of sections, then one section's rows
 let settingsLevel = "list";
 const SECTION_HINTS = {
+  language: "The game's text and this launcher",
   display: "Window, resolution, frame rate",
   quality: "Renderer, anti-aliasing, draw distance",
   upscaling: "Render at fewer pixels, then fill in",
@@ -906,7 +1200,8 @@ function settingRow(r) {
   row.innerHTML = '<div class="set-text"><span class="set-label"></span><span class="set-hint"></span></div><div class="set-ctl"></div><button type="button" class="set-reset" title="Back to the default">↺</button>';
   row.querySelector(".set-label").textContent = r.label;
   row.querySelector(".set-hint").textContent =
-    (r.hint ? r.hint + " " : "") + (r.type === "quality" ? "Custom when the settings are none of these." : `Default: ${defaultText(r)}.`);
+    r.type === "language" ? r.hint
+      : (r.hint ? r.hint + " " : "") + (r.type === "quality" ? "Custom when the settings are none of these." : `Default: ${defaultText(r)}.`);
   row.querySelector(".set-reset").addEventListener("click", () => resetRow(r));
   const ctl = row.querySelector(".set-ctl");
   const v = r.src ? fileValue(r) : cfg.game[r.key];
@@ -916,6 +1211,8 @@ function settingRow(r) {
     c.checked = r.type === "hidebit" ? !v : !!v; // a menu item's switch: on is shown
     c.setAttribute("aria-label", r.label);
     c.addEventListener("change", () => (r.type === "hidebit" ? setRow(r, c.checked ? 0 : 1) : r.src ? setRow(r, c.checked ? 1 : 0) : setGame({ [r.key]: c.checked })));
+  } else if (r.type === "language") {
+    ctl.append(languageSelect(() => (render(), renderSettings())));
   } else if (r.type === "gfx") {
     // Automatic, then every back end this platform has; those the client lacks shown but not picked
     const sel = document.createElement("select");
@@ -1032,7 +1329,7 @@ $("#section-defaults").addEventListener("click", async () => {
   else renderSettings();
 });
 $("#game-defaults").addEventListener("click", async () => {
-  if (!confirm("Put every setting back to its default? This includes the game's Config > Advanced settings.")) return;
+  if (!confirm(t("Put every setting back to its default? This includes the game's Config > Advanced settings."))) return;
   for (const r of SECTIONS.flatMap((s) => s.rows).filter(rowChanged).filter((r) => r.src)) await resetRow(r);
   setGame({ ...gameDefaults });
 });
@@ -1134,14 +1431,15 @@ function choice(name, paint, on, choose) {
 // the game (addons.cfg in the folder the game gets as its data folder). A tab for each kind host64
 // runs; Installed is where addons are turned on and off.
 let addonCat = null;
-let addonKind = "ashita";
+let addonKind = "mods"; // or a kind of addon
+let gameMods = null; // the mods built into the game (mods.rs); [] when its client lists none
 let addonQuery = "";
 let addonShow = "installed";
 let addonBusy = ""; // what is under way, said in the footer
 let addonArmed = ""; // a Remove clicked once: "kind/name"
 let addonSaid = ""; // what the last file install did, until the next action
 
-const dayOf = (secs) => new Date(secs * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const dayOf = (secs) => new Date(secs * 1000).toLocaleDateString(i18n.locale, { month: "short", day: "numeric" });
 const ago = (secs) => {
   if (!secs) return "";
   const m = Math.round((Date.now() / 1000 - secs) / 60);
@@ -1198,7 +1496,7 @@ async function addonInstallFiles(paths) {
     addonBusy = `Installing ${file}${paths.length > 1 ? ` (${i + 1} of ${paths.length})` : ""}…`;
     renderAddons();
     try {
-      const r = await invoke("addons_install_file", { account: selected, path, kind: addonKind });
+      const r = await invoke("addons_install_file", { account: selected, path, kind: addonKind === "mods" ? "xi" : addonKind });
       done.push(...r.installed);
       if (r.note) notes.push(r.note);
     } catch (err) {
@@ -1226,7 +1524,19 @@ async function addonInstallFiles(paths) {
   renderAddons(new Set(done));
 }
 
-const KIND_NAMES = { ashita: "Ashita", windower: "Windower", xi: "XI on Anything" };
+const KIND_NAMES = { mods: "Mods", ashita: "Ashita", windower: "Windower", xi: "XI on Anything" };
+
+function renderKinds() {
+  document.querySelectorAll("#sheet-addons [data-kind]").forEach((b) => {
+    b.classList.toggle("on", b.dataset.kind === addonKind);
+    const n = b.dataset.kind === "mods"
+      ? (gameMods || []).filter((x) => x.on && !x.why && (x.section !== "touch" || touchGroup()?.on !== false)).length
+      : (addonCat?.addons || []).filter((x) => x.kind === b.dataset.kind && x.installed).length;
+    b.innerHTML = "";
+    b.append(KIND_NAMES[b.dataset.kind]);
+    if (n) b.insertAdjacentHTML("beforeend", `<span class="count">${n}</span>`);
+  });
+}
 
 // `fresh`: "kind/name" of addons just installed from a file, scrolled to.
 function renderAddons(fresh) {
@@ -1237,13 +1547,14 @@ function renderAddons(fresh) {
     all: (x) => x.installed || x.listed,
     updates: (x) => x.update,
   };
-  document.querySelectorAll("#sheet-addons [data-kind]").forEach((b) => {
-    b.classList.toggle("on", b.dataset.kind === addonKind);
-    const n = (addonCat?.addons || []).filter((x) => x.kind === b.dataset.kind && x.installed).length;
-    b.innerHTML = "";
-    b.append(KIND_NAMES[b.dataset.kind]);
-    if (n) b.insertAdjacentHTML("beforeend", `<span class="count">${n}</span>`);
-  });
+  renderKinds();
+  const mods = addonKind === "mods";
+  $("#addons-show").hidden = $("#addons-file").hidden = $("#addons-check").hidden = mods;
+  $("#addons-search").placeholder = mods ? "Search mods" : "Search addons";
+  const a = account();
+  $("#addons-sub").textContent = mods ? "Built into the game."
+    : "Lua addons for the game; plugins (DLLs) don't run on it." + (a ? ` On and off are ${label(a)}'s.` : "");
+  if (mods) return renderMods();
   document.querySelectorAll("#sheet-addons [data-show]").forEach((b) => {
     const s = b.dataset.show;
     b.classList.toggle("on", s === addonShow);
@@ -1379,15 +1690,103 @@ function renderAddons(fresh) {
   $("#addons-update-all").disabled = $("#addons-check").disabled = $("#addons-file").disabled = busy;
 }
 
-async function openAddons() {
+// The Mods tab: a switch for each mod the account's game has, saved in mods.cfg. The game reads it
+// as it starts.
+const MOD_GROUPS = [["mods", "Loads with the game"], ["touch", "Touch controls and menus"]];
+// The mod that switches all the touch mods. Older games have none.
+const touchGroup = () => (gameMods || []).find((x) => x.section === "mods" && x.key === "touch");
+const touchParts = () => (gameMods || []).filter((x) => x.section === "touch");
+function renderMods() {
+  const q = addonQuery.trim().toLowerCase();
+  const list = $("#addon-list");
+  list.innerHTML = "";
+  const group = touchGroup();
+  const matches = (x) => !q || [x.title, x.key, x.about].some((s) => s.toLowerCase().includes(q));
+  for (const [section, title] of MOD_GROUPS) {
+    let shown = (gameMods || []).filter((x) => x.section === section && x !== group);
+    // the group's own name finds all of it
+    if (section !== "touch" || !group || !q || !matches(group)) shown = shown.filter(matches);
+    if (section === "touch" && group && (shown.length || matches(group))) shown.unshift(group);
+    if (!shown.length) continue;
+    const head = document.createElement("h3");
+    head.className = "mods-head";
+    head.textContent = title;
+    list.append(head, ...shown.map(modRow));
+  }
+  if (!list.children.length) {
+    const empty = document.createElement("p");
+    empty.className = "addon-empty";
+    empty.textContent = !gameMods ? "Loading…"
+      : gameMods.length ? "No mod matches."
+      : account() ? "This account's game doesn't list its mods. Update the launcher, or check the game folder."
+      : "Add an account to see its game's mods.";
+    list.append(empty);
+  }
+  $("#addons-status").textContent = "Switches are for every account, from the next time the game starts.";
+  $("#addons-status").classList.remove("bad");
+  $("#addons-update-all").hidden = true;
+}
+
+function modRow(x) {
+  const row = document.createElement("div");
+  const group = touchGroup();
+  row.className = "addon installed" + (group && x.section === "touch" ? " mod-part" : "");
+  row.innerHTML = '<div class="addon-text"><span class="addon-name"></span><span class="addon-by"></span><span class="addon-desc"></span></div><div class="addon-actions"><label class="switch addon-on"><input type="checkbox"><span></span></label></div>';
+  row.querySelector(".addon-name").textContent = x.title;
+  row.querySelector(".addon-desc").textContent = x.about;
+  if (x.why) {
+    row.querySelector(".addon-by").textContent = "Not in this version of the game";
+    row.title = x.why;
+  }
+  const box = row.querySelector("input");
+  box.setAttribute("aria-label", x.title);
+  row.showMod = () => {
+    const held = group && x.section === "touch" && !group.on;
+    box.checked = x.on && !x.why;
+    box.disabled = !!x.why || held;
+    row.classList.toggle("off", !x.on || !!x.why || held);
+  };
+  row.showMod();
+  box.addEventListener("change", async () => {
+    const changes = modChanges(x, box.checked);
+    try {
+      await invoke("mods_enable", { switches: changes.map(([m, on]) => ({ section: m.section, key: m.key, on })) });
+      for (const [m, on] of changes) m.on = on;
+    } catch (err) {
+      toast(err, { kind: "error", title: "Mods" });
+    }
+    // the rows stay, so the keyboard and the gamepad keep their place
+    for (const r of $("#addon-list").children) r.showMod?.();
+    renderKinds();
+  });
+  return row;
+}
+
+// What a click changes. The touch group brings all its parts when none is picked, and goes off with
+// the last one, as in the game.
+function modChanges(x, on) {
+  const group = touchGroup();
+  const parts = touchParts();
+  if (x === group && on && !parts.some((p) => p.on)) return [[x, on], ...parts.map((p) => [p, true])];
+  if (group && x.section === "touch" && !on && !parts.some((p) => p !== x && p.on)) return [[x, on], [group, false]];
+  return [[x, on]];
+}
+
+async function loadMods() {
   const a = account();
-  $("#addons-sub").textContent = a
-    ? `Lua addons for the game; plugins (DLLs) don't run on it. On and off are ${label(a)}'s.`
-    : "Lua addons for the game; plugins (DLLs) don't run on it.";
+  gameMods = null;
+  const got = a ? await invoke("mods_list", { accountId: a.id }).catch(() => null) : null;
+  if (account() !== a) return;
+  gameMods = got || [];
+  if (addonKind === "mods") renderAddons();
+}
+
+async function openAddons() {
   openSheet("addons");
   addonArmed = "";
+  const mods = loadMods();
   renderAddons();
-  await loadAddons(false);
+  await Promise.all([mods, loadAddons(false)]);
 }
 
 $("#addons-pill").addEventListener("click", openAddons);
@@ -1444,7 +1843,7 @@ $("#addons-update-all").addEventListener("click", async () => {
   for (const [i, x] of todo.entries()) await addonDo("addons_install", { kind: x.kind, name: x.name }, `Updating ${x.title} (${i + 1} of ${todo.length})…`);
 });
 $("#addons-file").addEventListener("click", async () => {
-  const picked = await dialog.open({ multiple: true, directory: false, filters: [{ name: "Addon", extensions: ["zip"] }] });
+  const picked = await dialog.open({ multiple: true, directory: false, filters: [{ name: t("Addon"), extensions: ["zip"] }] });
   if (picked) addonInstallFiles([].concat(picked));
 });
 // Files dropped on the window go to the Addons sheet while it is open (the webview gets no DOM drop
@@ -1459,19 +1858,22 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
 // --- start ------------------------------------------------------------------------------------------
 (async () => {
   cfg = await invoke("get_config");
+  cfg.groups ??= []; // the file leaves an empty list out
+  i18n.set(cfg.language);
   paths = await invoke("get_defaults");
   gameDefaults = await invoke("game_defaults");
   const files = await invoke("list_art", { folder: "wallpapers" });
   walls = [DEFAULT_WALL, ...files.filter((f) => f !== DEFAULT_WALL)].map(wallInfo).sort((x, y) => x.order - y.order);
   portraitGroups = await invoke("portrait_groups");
   await PROV.ready;
-  if (await invoke("is_running")) busy("FINAL FANTASY XI is running…");
+  for (const id of await invoke("playing")) playing.add(id);
+  wall = await invoke("wall_state");
   const first = cfg.accounts.some((a) => a.id === cfg.last_account) ? cfg.last_account : cfg.accounts[0]?.id ?? null;
   if (first) await pick(first);
   else render();
   // a session the provider still holds (the window was reloaded): back to signed in
   const held = await PROV.hooks.heldSession?.();
-  if (held && cfg.accounts.some((x) => x.id === held.account_id) && phase === "select") {
+  if (held && cfg.accounts.some((x) => x.id === held.account_id) && !playing.size && phase === "select") {
     await pick(held.account_id);
     phase = "ready";
     readyLine = "Signed in · " + (held.line || "");
@@ -1722,7 +2124,7 @@ async function phoneRun(what, args, start) {
     b.textContent = "✓ " + done;
     const when = document.createElement("span");
     when.className = "when";
-    when.textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    when.textContent = new Date().toLocaleTimeString(i18n.locale, { hour: "numeric", minute: "2-digit" });
     b.appendChild(when);
     phoneNote("");
   }

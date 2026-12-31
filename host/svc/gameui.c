@@ -58,6 +58,11 @@ static int g_nwatch;
 static int (*_Atomic g_test[MAX_TESTS])(const char *name, uint32_t win);
 static atomic_int g_ntests;
 static void (*_Atomic g_sink)(const char *name, int n, uint32_t text);
+static int (*_Atomic g_rest)(const char *name, uint32_t win);
+static void (*_Atomic g_sprite_sink)(uint32_t win, uint32_t sprite, int x,
+				     int y, uint32_t colour);
+static void (*_Atomic g_line_sink)(uint32_t win, int x, int y, uint32_t text,
+				   int n, uint32_t colour);
 
 static void trim(const char **s, size_t *n)
 {
@@ -117,6 +122,25 @@ void gameui_hide(const char *names)
 void gameui_show(const char *names)
 {
 	edit_list(names, 0);
+}
+
+void gameui_set_rest(int (*fn)(const char *name, uint32_t win))
+{
+	atomic_store(&g_rest, fn);
+	if (fn)
+		install();
+}
+
+void gameui_sprite_sink(void (*fn)(uint32_t win, uint32_t sprite, int x, int y,
+				   uint32_t colour))
+{
+	atomic_store(&g_sprite_sink, fn);
+}
+
+void gameui_line_sink(void (*fn)(uint32_t win, int x, int y, uint32_t text,
+				 int n, uint32_t colour))
+{
+	atomic_store(&g_line_sink, fn);
 }
 
 int gameui_add_test(int (*fn)(const char *name, uint32_t win))
@@ -183,14 +207,19 @@ static void log_name(const char *full)
 	fprintf(stderr, "[gameui] window \"%.16s\"\n", full);
 }
 
-/* What happens to a window as it draws. Notes watched ones. */
-static int decide(const char *name, uint32_t win)
+static void note_up(const char *name)
 {
-	int n = atomic_load(&g_ntests);
-
 	for (int i = 0; i < g_nwatch; ++i)
 		if (!strcmp(g_watch[i].name, name))
 			g_watch[i].drew = rt_monotonic_ns();
+}
+
+/* What happens to a window as it draws. */
+static int decide(const char *name, uint32_t win)
+{
+	int (*rest)(const char *name, uint32_t win);
+	int n = atomic_load(&g_ntests);
+
 	for (int i = 0; i < n; ++i) {
 		int r = g_test[i](name, win);
 
@@ -202,12 +231,64 @@ static int decide(const char *name, uint32_t win)
 	for (int i = 0; i < g_nhide; ++i)
 		if (!strcmp(g_hide[i], name))
 			return GAMEUI_HIDE;
+	rest = atomic_load(&g_rest);
+	if (rest) {
+		int r = rest(name, win);
+
+		if (r != GAMEUI_PASS)
+			return r;
+	}
 	return GAMEUI_SHOW;
 }
 
 /* The muted window now, and its lines so far. Game thread only. */
 static char g_muted[NAME_LEN + 1];
 static int g_muted_n, g_in_mute;
+static uint32_t g_muted_win;
+
+#if defined(FFXI_WRAP_SPRITE_DRAW) && defined(FFXI_WRAP_SPRITE_DRAW_SIZED)
+#define HAVE_SPRITES 1
+static int g_in_sized; /* the sized draw calls the plain one */
+
+static void sprite_seen(uint32_t sprite, uint32_t x, uint32_t y, uint32_t c)
+{
+	void (*fn)(uint32_t win, uint32_t sprite, int x, int y,
+		   uint32_t colour) = atomic_load(&g_sprite_sink);
+
+	if (g_in_mute && !g_in_sized && fn)
+		fn(g_muted_win, sprite, (int16_t)x, (int16_t)y, c);
+}
+
+/* thiscall sprite (x, y, colour, flags, skip) */
+static void sprite_wrap(Guest *g)
+{
+	sprite_seen(g->ecx, rt_arg(g, 0), rt_arg(g, 1), rt_arg(g, 2));
+	RT_NEXT(sprite_draw, sprite_wrap, g);
+}
+
+/* thiscall sprite (x, y, scale x, scale y, colour, flags, skip, 0) */
+static void sprite_sized_wrap(Guest *g)
+{
+	sprite_seen(g->ecx, rt_arg(g, 0), rt_arg(g, 1), rt_arg(g, 4));
+	++g_in_sized;
+	RT_NEXT(sprite_draw_sized, sprite_sized_wrap, g);
+	--g_in_sized;
+}
+#endif
+
+#if defined(FFXI_WRAP_MOJI_DRAW)
+/* thiscall font (x, y, text, bytes or 0, colour, flags, scale x, scale y) */
+static void moji_wrap(Guest *g)
+{
+	void (*fn)(uint32_t win, int x, int y, uint32_t text, int n,
+		   uint32_t colour) = atomic_load(&g_line_sink);
+
+	if (g_in_mute && fn && rt_arg(g, 2))
+		fn(g_muted_win, (int)rt_arg(g, 0), (int)rt_arg(g, 1),
+		   rt_arg(g, 2), (int)rt_arg(g, 3), rt_arg(g, 4));
+	RT_NEXT(moji_draw, moji_wrap, g);
+}
+#endif
 
 #if defined(FFXI_WRAP_MENU_TEXT_DRAW)
 /* The lobby windows' text: cdecl (text, rect, flags). */
@@ -322,6 +403,7 @@ static void draw_wrap(Guest *g)
 	if (g_log_names)
 		log_name(full);
 	short_name(full, name);
+	note_up(name);
 	r = decide(name, win);
 	note_drawn(win, layout, r != GAMEUI_SHOW);
 	if (r == GAMEUI_SHOW) {
@@ -331,7 +413,11 @@ static void draw_wrap(Guest *g)
 	if (r == GAMEUI_MUTE) {
 		strcpy(g_muted, name);
 		g_muted_n = 0;
+		g_muted_win = win;
 		g_in_mute = 1;
+#if defined(HAVE_SPRITES)
+		sprite_seen(0, 0, 0, 0);
+#endif
 		d3d8_mute_ui(1);
 		RT_NEXT(menu_window_draw, draw_wrap, g);
 		d3d8_mute_ui(0);
@@ -347,16 +433,70 @@ static void draw_wrap(Guest *g)
 }
 
 #if defined(FFXI_WRAP_COMPASS_DRAW)
-/* The compass and its clock are one draw (thiscall, no arguments). */
+static int g_compass_x = -1, g_compass_y;
+enum { COMPASS_SHOWN = 0xd }; /* u8, 0 while a menu or an event covers it */
+
+/*
+ * The compass and its clock are one draw (thiscall, no arguments). The game
+ * calls it even when the compass is not on screen. It sets the anchor at
+ * +0x28 and +0x2a when the log moves, so a new place holds for this draw only.
+ */
 static void compass_wrap(Guest *g)
 {
-	if (decide("compass", 0) != GAMEUI_SHOW)
+	const uint32_t o = g->ecx;
+	uint16_t x, y;
+
+	if (*(const uint8_t *)GUEST_PTR(o + COMPASS_SHOWN))
+		note_up("compass");
+	if (decide("compass", 0) != GAMEUI_SHOW) {
 		rt_return(g, g->eax, 0);
-	else
+		return;
+	}
+	if (g_compass_x < 0) {
 		RT_NEXT(compass_draw, compass_wrap, g);
+		return;
+	}
+	x = rd16(o + 0x28), y = rd16(o + 0x2a);
+	wr16(o + 0x28, (uint16_t)g_compass_x);
+	wr16(o + 0x2a, (uint16_t)g_compass_y);
+	RT_NEXT(compass_draw, compass_wrap, g);
+	wr16(o + 0x28, x);
+	wr16(o + 0x2a, y);
 }
 #endif
 #endif
+
+void gameui_compass_at(int x, int y)
+{
+#if defined(FFXI_WRAP_COMPASS_DRAW)
+	if (x >= 0)
+		install();
+	g_compass_x = x;
+	g_compass_y = y;
+#else
+	(void)x;
+	(void)y;
+#endif
+}
+
+static float g_spot_left = -1, g_spot_bottom;
+
+void gameui_compass_spot_set(float left, float bottom)
+{
+	g_spot_left = left;
+	g_spot_bottom = bottom;
+}
+
+int gameui_compass_spot(float *left, float *bottom)
+{
+	float l = g_spot_left, b = g_spot_bottom;
+
+	if (l < 0)
+		return 0;
+	*left = l;
+	*bottom = b;
+	return 1;
+}
 
 int gameui_ready(void)
 {
@@ -383,6 +523,13 @@ static void install(void)
 #endif
 #if defined(FFXI_WRAP_MENU_TEXT_DRAW)
 	RT_WRAP(menu_text_draw, RT_ORDER_EARLY, text_wrap);
+#endif
+#if defined(HAVE_SPRITES)
+	RT_WRAP(sprite_draw, RT_ORDER_EARLY, sprite_wrap);
+	RT_WRAP(sprite_draw_sized, RT_ORDER_EARLY, sprite_sized_wrap);
+#endif
+#if defined(FFXI_WRAP_MOJI_DRAW)
+	RT_WRAP(moji_draw, RT_ORDER_EARLY, moji_wrap);
 #endif
 #if defined(HAVE_HIT)
 	RT_WRAP(window_hit, RT_ORDER_EARLY, hit_wrap);

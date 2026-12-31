@@ -39,9 +39,10 @@ static void settings(void)
 	xi_ls_parse(
 		&s,
 		"# a comment\r\nserver = custom\r\nhost= my.server.net\x20\nuser=Shantotto\npassword= pa ss\x20\n"
-		"remember_password=1\nwidescreen=16:9\ngame=usb:/xi/FINAL FANTASY XI\nupdate_channel=stable\n"
+		"remember_password=1\nwidescreen=16:9\nfps_counter=1\ngame=usb:/xi/FINAL FANTASY XI\nupdate_channel=stable\n"
 		"; another\nnot a line\nupdate_seen=3\n");
-	CHECK(s.server == XI_LS_CUSTOM && s.remember && s.wide == XI_LW_169);
+	CHECK(s.server == XI_LS_CUSTOM && s.remember && s.wide == XI_LW_169 &&
+	      s.fps);
 	STREQ(s.host, "my.server.net");
 	STREQ(xi_ls_host(&s), "my.server.net");
 	STREQ(s.user, "Shantotto");
@@ -139,6 +140,10 @@ static void args(void)
 	n = xi_ls_args(&s, NULL, argv, 16, buf, sizeof(buf));
 	CHECK(n == 11 && !strcmp(argv[10], "FFXI_WII_WIDESCREEN=1") &&
 	      !strcmp(argv[5], "10.0.0.2"));
+	s.fps = 1;
+	n = xi_ls_args(&s, NULL, argv, 16, buf, sizeof(buf));
+	CHECK(n == 12 && !strcmp(argv[11], "FFXI_FPS=1"));
+	s.fps = 0;
 	CHECK(xi_ls_args(&s, NULL, argv, 4, buf, sizeof(buf)) == -1);
 	CHECK(xi_ls_args(&s, NULL, argv, 16, buf, 20) == -1);
 
@@ -191,6 +196,10 @@ static void args(void)
 	      xi_l_own_arg("FFXI_WII_LAUNCHER=0") && !xi_l_own_arg("--game"));
 	CHECK(xi_l_own_arg("FFXI_WII_GAME_DOL=sd:/x.dol") &&
 	      !xi_l_own_arg("FFXI_WII_TIMEOUT=0"));
+	static char *const back[] = { "FFXI_WII_LAUNCHER=0", XI_L_USB_MISSING };
+
+	CHECK(xi_l_own_arg(XI_L_USB_MISSING) && xi_l_usb_missing(2, back) &&
+	      !xi_l_usb_missing(1, back) && xi_l_menu_wanted(2, back));
 	static char *const off[] = { "net=x:1", "FFXI_WII_LAUNCHER=0" };
 
 	CHECK(xi_l_menu_wanted(0, off) == 1 && xi_l_menu_wanted(1, off) == 1 &&
@@ -462,15 +471,41 @@ static void menu(void)
 	xi_l_step(&l, XI_LI_LEFT, 0, 0, 0);
 	CHECK(l.s.wide == XI_LW_169);
 
-	/* the game folder: sd: and usb: only when usb: is mounted */
-	go(&l, XI_LR_GAME);
-	xi_l_step(&l, XI_LI_RIGHT, 0, 0, 0);
-	STREQ(l.s.game, "sd:/xi/FINAL FANTASY XI");
-	l.have_usb = 1;
-	xi_l_step(&l, XI_LI_RIGHT, 0, 0, 0);
+	/* the FPS counter flips with A, Left or Right */
+	go(&l, XI_LR_FPS);
+	CHECK(!l.s.fps);
+	xi_l_step(&l, XI_LI_A, 0, 0, 0);
+	CHECK(l.s.fps);
+	xi_l_step(&l, XI_LI_LEFT, 0, 0, 0);
+	CHECK(!l.s.fps);
+
+	/* where the game is: A, Left or Right swap the SD card and USB */
+	go(&l, XI_LR_PLACE);
+	xi_l_row_value(&l, XI_LR_PLACE, v, sizeof(v));
+	STREQ(v, "SD card");
+	l.dirty = 0;
+	xi_l_step(&l, XI_LI_A, 0, 0, 0);
 	STREQ(l.s.game, "usb:/xi/FINAL FANTASY XI");
+	CHECK(l.dirty && l.screen == XI_LSCR_MENU);
+	xi_l_row_value(&l, XI_LR_PLACE, v, sizeof(v));
+	STREQ(v, "USB drive (not found)");
+	l.have_usb = 1;
+	xi_l_row_value(&l, XI_LR_PLACE, v, sizeof(v));
+	STREQ(v, "USB drive");
 	xi_l_step(&l, XI_LI_LEFT, 0, 0, 0);
 	STREQ(l.s.game, "sd:/xi/FINAL FANTASY XI");
+	/* a folder of the player's own keeps its name */
+	snprintf(l.s.game, sizeof(l.s.game), "usb:/games/FFXI");
+	xi_l_step(&l, XI_LI_RIGHT, 0, 0, 0);
+	STREQ(l.s.game, "sd:/games/FFXI");
+	/* one with no device goes to the usual folder */
+	snprintf(l.s.game, sizeof(l.s.game), "FFXI");
+	xi_l_step(&l, XI_LI_RIGHT, 0, 0, 0);
+	STREQ(l.s.game, "usb:/xi/FINAL FANTASY XI");
+	/* the folder's own row only edits */
+	go(&l, XI_LR_GAME);
+	xi_l_step(&l, XI_LI_RIGHT, 0, 0, 0);
+	STREQ(l.s.game, "usb:/xi/FINAL FANTASY XI");
 	/* edited: an empty folder goes back to the default */
 	xi_l_step(&l, XI_LI_A, 0, 0, 0);
 	while (l.ktext[0])
@@ -522,7 +557,7 @@ static void menu(void)
 	      XI_LA_NONE);
 	CHECK(l.cursor == XI_LR_GAME);
 	CHECK(xi_l_step(&l, XI_LI_A, 1, XI_LM_X0 + 10,
-			XI_LM_TOP + XI_LR_EXIT * XI_LM_PITCH + 25) ==
+			XI_LM_TOP + XI_LR_EXIT * XI_LM_PITCH + 20) ==
 	      XI_LA_EXIT);
 	/* the pointer on a disabled row leaves the cursor */
 	l.s.server = XI_LS_HORIZON;

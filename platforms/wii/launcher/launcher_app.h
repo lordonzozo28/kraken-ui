@@ -22,6 +22,8 @@
 void xl_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Brings the network up once, for the updater. 0, or IOS's error. */
 int xl_net_up(void);
+/* Mounts the USB drive as usb:, if there is one. */
+int xl_usb_mount(void);
 /* A power button or the PC's QUIT was pressed: the menus leave. */
 int xl_stop_asked(void);
 

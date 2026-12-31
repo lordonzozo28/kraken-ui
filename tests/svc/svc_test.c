@@ -10,6 +10,8 @@
 #include "../../host/svc/life.h"
 #include "../../host/svc/mods.h"
 #include "../../host/svc/overlay.h"
+#include "../../host/svc/undo.h"
+#include "../../runtime/runtime.h"
 
 static char g_ran[16];
 
@@ -168,15 +170,25 @@ static void config_tests(const char *dir)
 	remove(path);
 
 	struct config_row row = {
-		"Interface",	"Menus",    "Rows", "rows", "n", 2,
-		{ "10", "20" }, { 10, 20 }, 10,	    "",	    0
+		.label = "Rows",
+		.section = "rows",
+		.key = "n",
+		.nopt = 2,
+		.opt = { "10", "20" },
+		.val = { 10, 20 },
+		.dflt = 10,
 	};
-	need(!config_row_add(&row) && config_rows() == 1 &&
+	struct config_row bad = row;
+
+	need(!config_row_add(&row) && !config_row_add(&row) &&
+		     config_rows() == 1 &&
 		     !strcmp(config_row(0)->label, "Rows"),
-	     "row added");
-	row.nopt = 6;
-	need(config_row_add(&row) == -1 && config_rows() == 1,
-	     "row with too many options refused");
+	     "row added once");
+	bad.nopt = 6;
+	need(config_row_add(&bad) == -1, "row with too many options refused");
+	bad.nopt = 0;
+	need(config_row_add(&bad) == -1, "slider with no range refused");
+	need(config_rows() == 1, "refused rows are not listed");
 	need(!config_row(1), "no row past the end");
 }
 
@@ -193,9 +205,43 @@ static int mod_ok(void)
 	return 0;
 }
 
+static int g_steps, g_offs;
+static GuestFn g_wrap;
+
+static void mod_step(void)
+{
+	g_steps++;
+}
+
+static void mod_wrap(Guest *g)
+{
+	(void)g;
+}
+
+static void mod_off(void)
+{
+	g_offs++;
+}
+
+static const struct config_row MOD_ROW = { .label = "Size",
+					   .section = "adds",
+					   .key = "size",
+					   .hi = 1 };
+
+static int mod_adds(void)
+{
+	g_setups++;
+	life_add(LIFE_FRAME, LIFE_ORDER_NORMAL, "adds", mod_step);
+	rt_wrap_add(&g_wrap, RT_ORDER_NORMAL, mod_wrap);
+	config_row_add(&MOD_ROW);
+	undo_call(mod_off);
+	return 0;
+}
+
 static int mod_bad(void)
 {
 	g_setups++;
+	life_add(LIFE_FRAME, LIFE_ORDER_NORMAL, "bad", mod_step);
 	return -1;
 }
 
@@ -204,8 +250,34 @@ const struct xi_mod xi_mods[] = {
 	{ "bad", "Bad", "1", mod_bad, 0 },
 	{ "off", "Off", "1", mod_ok, 0 },
 	{ "absent", "Absent", "1", 0, "this game build has no wraps.x" },
+	{ "optin", "Opt in", "1", mod_ok, 0, "", 1 },
+	{ "adds", "Adds", "1", mod_adds, 0, "", 1 },
 };
-const int xi_nmods = 4;
+const int xi_nmods = 6;
+
+/* Turned on and off while the game runs. */
+static void live_tests(void)
+{
+	mods_want(5, 1);
+	need(mods_state(5) == MOD_OFF, "a switch waits for the frame's end");
+	life_run(LIFE_FRAME);
+	need(mods_state(5) == MOD_ON && g_wrap == mod_wrap, "turned on live");
+	life_run(LIFE_FRAME);
+	need(g_steps == 1, "its frame step runs");
+	need(mods_has_settings(5) && !mods_has_settings(0), "its settings");
+	mods_show_settings(5, 1);
+	need(mods_settings_shown(5), "its window");
+	mods_want(5, 0);
+	life_run(LIFE_FRAME);
+	life_run(LIFE_FRAME);
+	need(mods_state(5) == MOD_OFF && g_steps == 2 && !g_wrap,
+	     "turned off, its step and wrap are gone");
+	need(g_offs == 1 && !mods_settings_shown(5),
+	     "its own cleanup ran, and its window closed");
+	mods_want(5, 1);
+	life_run(LIFE_FRAME);
+	need(mods_state(5) == MOD_ON && g_wrap == mod_wrap, "on once more");
+}
 
 static void mods_tests(const char *dir)
 {
@@ -215,16 +287,23 @@ static void mods_tests(const char *dir)
 	remove(path);
 	config_load(dir);
 	mods_want(2, 0);
+	config_set("off", "on", "1");
+	config_set("optin", "on", "0");
 	mods_setup();
 	need(g_setups == 2, "only built mods that are on set up");
 	need(mods_state(0) == MOD_ON && mods_state(1) == MOD_FAILED &&
 		     mods_state(2) == MOD_OFF && mods_state(3) == MOD_NOT_BUILT,
 	     "mod states");
 	need(mods_wanted(0) && !mods_wanted(2), "wanted by default, or not");
+	need(!mods_wanted(4) && mods_state(4) == MOD_OFF,
+	     "off by default, until it is turned on");
+	mods_want(4, 1);
 	mods_want(0, 0);
 	config_load(dir);
+	need(mods_wanted(4), "turned on");
 	need(!mods_wanted(0) && mods_state(0) == MOD_ON,
-	     "a switch is saved and applies at the next start");
+	     "a switch is saved, and applies after the frame");
+	live_tests();
 	remove(path);
 }
 

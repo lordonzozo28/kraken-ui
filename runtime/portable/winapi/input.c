@@ -5,6 +5,7 @@
  * DirectInput's mouse is. Gamepads are SDL gamepads, presented in the layout an Xbox controller
  * has under DirectInput (the one FFXI's gamepad configuration is written around). */
 #include <SDL3/SDL.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -796,6 +797,39 @@ static int16_t flip(int16_t v)
 	return v == -32768 ? 32767 : (int16_t)-v;
 }
 
+/*
+ * The game drops each of the stick's two directions below a third of its way,
+ * and walks or runs by how far the stick is pushed. A handheld's short stick
+ * falls below that all the time, and so does a Classic Controller's. With
+ * FFXI_PAD_RUN=1 a light push is a walk and any more is a run, in the
+ * direction the stick has. On by default on the Wii.
+ */
+#define RUN_REST 4500.0 /* nothing below: the stick at rest is not at 0 */
+#define RUN_FULL 11500.0 /* a run from here */
+#define RUN_WALK 16000.0 /* a walk, for the game: just over its third */
+
+static void stick_run(int16_t *x, int16_t *y)
+{
+	static int on = -1;
+	const double r = sqrt((double)*x * *x + (double)*y * *y);
+	double k;
+
+	if (on < 0) {
+		const char *e = getenv("FFXI_PAD_RUN");
+
+#ifdef FFXI_WII
+		on = !e || *e != '0';
+#else
+		on = e && *e == '1';
+#endif
+	}
+	if (!on)
+		return;
+	k = r < RUN_REST ? 0 : (r < RUN_FULL ? RUN_WALK : 32767.0) / r;
+	*x = (int16_t)(*x * k);
+	*y = (int16_t)(*y * k);
+}
+
 int input_xpad(int index, XPad *x)
 {
 	SDL_Gamepad *p = pad(index);
@@ -841,6 +875,7 @@ int input_xpad(int index, XPad *x)
 	x->lx = pad_axis(p, SDL_GAMEPAD_AXIS_LEFTX);
 	x->ly = flip(pad_axis(
 		p, SDL_GAMEPAD_AXIS_LEFTY)); /* SDL: down is positive */
+	stick_run(&x->lx, &x->ly);
 	x->rx = pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTX);
 	x->ry = flip(pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTY));
 	return 1;

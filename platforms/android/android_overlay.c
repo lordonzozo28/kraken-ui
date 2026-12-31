@@ -99,7 +99,7 @@ static void send_shapes(int screen, const GfxTouchShape *shapes, int n)
 	memcpy(g_last[screen], shapes, sizeof *shapes * (size_t)n);
 	g_nlast[screen] = n;
 	float v[GFX_TOUCH_MAX * 8];
-	char labels[GFX_TOUCH_MAX * 9 + 1] = "";
+	char labels[GFX_TOUCH_MAX * (sizeof(shapes->label) + 1) + 1] = "";
 	for (int i = 0; i < n; ++i) {
 		const GfxTouchShape *s = &shapes[i];
 		float *o = &v[i * 8];

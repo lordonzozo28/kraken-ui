@@ -588,6 +588,46 @@ void rt_regs_off(uint32_t at, unsigned reg, uint32_t mine, uint32_t left);
 		if ((m) & 0x100u)     \
 			df = g->df;   \
 	} while (0)
+/*
+ * XI_RECOMP_POISON=1 (recomp/wii_abi.py): each call marks the registers in g
+ * its callee must not read, then looks for the marks and puts the values
+ * back. rt_poison_off logs a register the callee changed or a wrong esp, once
+ * per address. A callee that does read one works on 0xDEAD00xx.
+ */
+void rt_poison_off(Guest *g, uint32_t at, unsigned int reg, uint32_t got);
+#define RT_POISON_REG(r) ((&g->eax)[r])
+#define RT_POISON_IN(m)                                                   \
+	uint32_t pz_[8];                                                  \
+	do {                                                              \
+		for (unsigned int r_ = 0; r_ < 8; ++r_) {                 \
+			pz_[r_] = RT_POISON_REG(r_);                      \
+			if (!((m) >> r_ & 1u))                            \
+				RT_POISON_REG(r_) = 0xDEAD0000u | r_ * 4; \
+		}                                                         \
+	} while (0)
+#define RT_POISON_OUT(m, at)                                                   \
+	do {                                                                   \
+		for (unsigned int r_ = 0; r_ < 8; ++r_) {                      \
+			if ((m) >> r_ & 1u)                                    \
+				continue;                                      \
+			if (RT_POISON_REG(r_) != (0xDEAD0000u | r_ * 4))       \
+				rt_poison_off(g, (at), r_, RT_POISON_REG(r_)); \
+			RT_POISON_REG(r_) = pz_[r_];                           \
+		}                                                              \
+	} while (0)
+/* the ones no caller reads after the callee returns */
+#define RT_POISON_DEAD(m)                                                 \
+	do {                                                              \
+		for (unsigned int r_ = 0; r_ < 8; ++r_)                   \
+			if ((m) >> r_ & 1u)                               \
+				RT_POISON_REG(r_) = 0xDEAD0001u | r_ * 4; \
+	} while (0)
+#define RT_POISON_ESP(at)                                  \
+	do {                                               \
+		if (g->esp != esp)                         \
+			rt_poison_off(g, (at), 4, g->esp); \
+	} while (0)
+
 #define FLAGS_STORE                  \
 	do {                         \
 		g->cf = (uint8_t)cf; \
@@ -641,6 +681,10 @@ void rt_rdtsc(Guest *g);
  */
 extern RT_HOT_GLOBAL uint32_t rt_lock_contended;
 void rt_safepoint(void);
+#if defined(XI_WII_TRANSLATION) && defined(__GNUC__)
+/* The translation is built for size, where GCC calls even one load. */
+__attribute__((always_inline))
+#endif
 RT_INLINE uint32_t rt_load32_relaxed(const uint32_t *p)
 {
 #if defined(_MSC_VER)
@@ -837,9 +881,52 @@ RT_INLINE uint16_t fstsw(Guest *g)
 	return fstsw_top(g, g->top);
 }
 
+/*
+ * Rounding without the C library, for |x| below RT_RND_SMALL. ARM before
+ * ARMv8 has no instruction that rounds a double, so trunc, floor, ceil and
+ * nearbyint are library calls there. It does convert to int32 toward zero
+ * in one instruction, and the rest follows from that exactly: the fraction
+ * x - t is exact, and every rounding keeps the sign of x (so -0.3 rounds
+ * to -0.0). Defined everywhere so a host test can check it against libm.
+ */
+#define RT_RND_SMALL 2147483647.0
+RT_INLINE double frnd_small(unsigned int cw, double x)
+{
+	int32_t t = (int32_t)x;
+	double r = (double)t, d = x - r;
+
+	switch ((cw >> 10) & 3u) {
+	case 0:
+		if (d > 0.5 || (d == 0.5 && (t & 1)))
+			r += 1.0;
+		else if (d < -0.5 || (d == -0.5 && (t & 1)))
+			r -= 1.0;
+		break;
+	case 1:
+		if (r > x)
+			r -= 1.0;
+		break;
+	case 2:
+		if (r < x)
+			r += 1.0;
+		break;
+	default:
+		break;
+	}
+	return copysign(r, x);
+}
+
+#if defined(__arm__) && __ARM_ARCH < 8
+#define RT_RND_FAST 1
+#else
+#define RT_RND_FAST 0
+#endif
+
 /* Round per the control word's RC field (00 nearest-even, 01 down, 10 up, 11 truncate). */
 RT_INLINE double frnd_cw(unsigned cw, double x)
 {
+	if (RT_RND_FAST && fabs(x) < RT_RND_SMALL)
+		return frnd_small(cw, x);
 	switch ((cw >> 10) & 3u) {
 	case 0:
 		return nearbyint(
@@ -860,12 +947,19 @@ RT_INLINE double frnd(Guest *g, double x)
 /* FIST/FISTP: out of range or NaN stores the "integer indefinite" value. */
 RT_INLINE int16_t fist16_cw(unsigned cw, double x)
 {
+	if (RT_RND_FAST && fabs(x) < RT_RND_SMALL) {
+		int32_t v = (int32_t)frnd_small(cw, x);
+
+		return v < -32768 || v > 32767 ? (int16_t)0x8000 : (int16_t)v;
+	}
 	double r = frnd_cw(cw, x);
 	return (r != r || r < -32768.0 || r > 32767.0) ? (int16_t)0x8000 :
 							 (int16_t)r;
 }
 RT_INLINE int32_t fist32_cw(unsigned cw, double x)
 {
+	if (RT_RND_FAST && fabs(x) < RT_RND_SMALL)
+		return (int32_t)frnd_small(cw, x);
 	double r = frnd_cw(cw, x);
 	return (r != r || r < -2147483648.0 || r > 2147483647.0) ?
 		       (int32_t)0x80000000u :
@@ -873,6 +967,9 @@ RT_INLINE int32_t fist32_cw(unsigned cw, double x)
 }
 RT_INLINE int64_t fist64_cw(unsigned cw, double x)
 {
+	/* through int32: VFPv2 has no conversion to int64 (__aeabi_d2lz) */
+	if (RT_RND_FAST && fabs(x) < RT_RND_SMALL)
+		return (int32_t)frnd_small(cw, x);
 	double r = frnd_cw(cw, x);
 	return (r != r || r < -9223372036854775808.0 ||
 		r >= 9223372036854775808.0) ?
@@ -955,10 +1052,20 @@ RT_INLINE int64_t fist64(Guest *g, double x)
  * only what the callee can change comes back. X87_RESYNC follows a callee
  * that takes no x87 argument but may leave a float: the top tells.
  */
-#define X87_STORE_M(m)                                       \
+#define X87_STORE_M(m)                     \
+	do {                               \
+		g->fcw = (uint16_t)x87_cw; \
+		X87_STORE_TOP_M(m);        \
+	} while (0)
+/* The same in a function that never writes the control word. */
+#define X87_STORE_TOP_M(m)         \
+	do {                       \
+		g->top = x87_top;  \
+		X87_STORE_ST_M(m); \
+	} while (0)
+/* The slots alone, where g has the top too. */
+#define X87_STORE_ST_M(m)                                    \
 	do {                                                 \
-		g->top = x87_top;                            \
-		g->fcw = (uint16_t)x87_cw;                   \
 		if ((m) & 0x01u)                             \
 			g->st[x87_top] = x87_s0;             \
 		if ((m) & 0x02u)                             \

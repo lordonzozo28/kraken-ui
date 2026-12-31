@@ -48,6 +48,11 @@ void display_policy(const DisplayIn *in, DisplayOut *out)
 	}
 	out->rect_x = (int)lround(sx * d), out->rect_y = (int)lround(sy * d);
 	out->rect_w = (int)lround(sw * d), out->rect_h = (int)lround(sh * d);
+	/* Whole points can round past the edge, and Vulkan refuses that. */
+	if (in->px_w > 0 && out->rect_x + out->rect_w > in->px_w)
+		out->rect_w = in->px_w - out->rect_x;
+	if (in->px_h > 0 && out->rect_y + out->rect_h > in->px_h)
+		out->rect_h = in->px_h - out->rect_y;
 }
 
 #ifndef DISPLAY_FIT_POLICY_ONLY
@@ -97,6 +102,8 @@ static int read_window(SDL_Window *win, DisplayIn *in)
 	in->win_w = (int)lroundf((float)cw / g_coords),
 	in->win_h = (int)lroundf((float)ch / g_coords);
 	in->density = (float)pw / (float)in->win_w;
+	in->px_w = pw;
+	in->px_h = ph;
 	SDL_Rect safe;
 	int laptop = display_fit_laptop(in->win_w, in->win_h);
 	int portrait = in->win_h > in->win_w ||

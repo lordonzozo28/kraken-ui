@@ -57,6 +57,7 @@ struct GxzEntry {
 	/* the bytes the back end keeps at list (struct GfxNative.held) */
 	uint32_t held;
 	uint32_t last_frame;
+	uint32_t outside; /* last drawn from a list kept elsewhere, 0 never */
 	/*
 	 * the frame it was built (its scan paid that frame's budget for its
 	 * first recording too)
@@ -194,6 +195,8 @@ void gxz_touch(struct GxzCache *c, struct GxzEntry *e, uint32_t frame);
  * 0xRRGGBBAA, u v) into out (n * 9)
  */
 void gxz_words(const struct GxzEntry *e, uint32_t *out);
+/* All positions are required to bound the distance to a light. */
+int gxz_positions(const struct GxzEntry *e, float *out, uint32_t capacity);
 /*
  * (brightvtx) the entry's normals and colour 0 as four host words a vertex (nx
  * ny nz as their bits, colour 0 as 0xRRGGBBAA): those made, else (make) made

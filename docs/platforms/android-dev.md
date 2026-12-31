@@ -16,7 +16,7 @@ desktop Metal, D3D12 and C Vulkan back ends keep their own build paths.
 - **Graphics:** no Modern FX extensions. The game's own D3D8 lighting, fog, textures and shadows
   work.
 - **Config > Advanced:** Display (Frame Rate, Interface Shape, window and resolution), Interface and
-  Gamepad. The addon host is off, so Addons shows only with `--android-addons 1`.
+  Gamepad. `--android-addons 0` turns the addon host off, and Addons with it.
 - **Input:** the touch controls below, a controller, or a keyboard.
 
 ## From the launcher
@@ -139,7 +139,8 @@ These are the iPhone build's ([ios.md](ios-dev.md)), shared through `FFXI_MOBILE
   safe area's pixels (beside a camera cutout) within a pixel budget (about 2.4 MP on a phone, 4 MP
   on a tablet or a Fold's inner screen; `FFXI_MAX_PIXELS` overrides it), and the interface at about a
   dp a pixel. It follows window changes, such as a Fold opened or closed. The frame is presented into
-  the safe area and the pointer is mapped to match.
+  the safe area and the pointer is mapped to match. The safe area leaves out only a camera
+  cutout, not the navigation bar or the back gesture's strips (`GameActivity.createSDLSurface`).
 - **Touch controls:** `host/touch.c`, from the sign-in screen on. It is SDL's virtual gamepad, so
   the game sees an Xbox pad.
   - A floating left stick, a drag elsewhere for the camera, PlayStation-shaped face buttons, the
@@ -154,7 +155,7 @@ These are the iPhone build's ([ios.md](ios-dev.md)), shared through `FFXI_MOBILE
 - **Controller sticks:** Config > Gamepad's Sticks rows say which of the controller's own axes each
   stick axis is (`host/padmap.c`), for a controller SDL reads wrong (a handheld's built-in sticks).
   - Select a row and push that stick right or down, or pick the axis with left and right. Back
-    cancels. Button rows record the next button pressed.
+    cancels. Button rows record the next button pressed, on the controller or the touch controls.
   - The game ignores the controller while a row records.
   - The result is an SDL gamepad mapping, applied at once and kept in `gamepads.txt` in the data
     folder.
@@ -180,7 +181,7 @@ keep the scene, resolution and effects the same.
 | Argument | Behavior and limits |
 | --- | --- |
 | `--android-native-geometry 0` | On by default where the build has the verified 2025-11-12 layout: the shared NEON geometry kernels, which compute what the original's SSE path does (the translated code keeps x87 intermediates). Unsupported state falls back. 0 turns it off. |
-| `--android-addons 1` | The addon host and Config > Advanced's Addons page (`FFXI_ADDONS`). Default 0. |
+| `--android-addons 1` | The addon host and Config > Advanced's Addons page (`FFXI_ADDONS`). Default 1. |
 | `--android-readback 1` | Forces Delayed for the occlusion check (below), for the keyed visibility experiments that need it. |
 | `--android-encode-cache 0` | On by default: reuses identical command bindings and descriptors, with invalidation. 0 turns it off. |
 | `--android-pass-plan 1` | Experimental pass planner, from pass dependencies. It runs fewer passes but has not shown a useful FPS gain on its own. |

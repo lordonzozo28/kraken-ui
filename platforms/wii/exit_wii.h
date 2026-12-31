@@ -47,6 +47,9 @@ int xi_wii_exit_is_exempt(lwp_t t);
 int xi_wii_exit_parkable(void); /* the calling thread would be parked now */
 /* parks the calling thread for ever when it is parkable */
 void xi_wii_exit_point(void);
+
+/* Closes the USB keyboard (usb_kbd.c sets it), or NULL. */
+extern void (*xi_wii_exit_keyboard)(void);
 void xi_wii_exit_park(const char *where) __attribute__((noreturn));
 uint32_t xi_wii_exit_parked_count(void);
 int xi_wii_exit_thread_parked(lwp_t t);
@@ -63,9 +66,10 @@ void xi_wii_exit_set_game_thread(lwp_t t);
 int xi_wii_exit_quiesce(uint32_t ms, char *note, uint32_t note_n);
 
 /*
- * The stages, on the TV: a row of numbered squares near the top of the
- * picture. The CPU paints them into the framebuffers the video interface
- * scans, with no GX and no IOS, so it works with interrupts off.
+ * The stages, on the TV with FFXI_WII_EXIT_MARKS=1: a row of numbered squares
+ * near the top of the picture, to show where an exit hangs, as the log is
+ * closed by then. The CPU paints them into the framebuffers the video
+ * interface scans, with no GX and no IOS, so it works with interrupts off.
  *
  * - Square k is grey before stage k, green once reached, yellow when reached
  *   late or with a step skipped.

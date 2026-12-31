@@ -81,6 +81,9 @@ def load(folder):
     for p in plats:
         if p != '*' and p not in PLATFORMS:
             die(f'{where}: unknown platform {p!r}')
+    default = m.get('default', 'on')
+    if default not in ('on', 'off'):
+        die(f'{where}: default {default!r} is not "on" or "off"')
     needs = m.get('needs', {}).get('sites', [])
     sections = ', '.join(SECTIONS)
     for site in needs:
@@ -95,6 +98,8 @@ def load(folder):
         die(f'{where}: no sources in src/')
     return types.SimpleNamespace(
         name=folder, title=m.get('title', folder),
+        description=m.get('description', ''),
+        default_off=int(default == 'off'),
         version=m.get('version', '0'), platforms=plats, sites=needs,
         sources=srcs, shims=check_shims(m.get('shims', []), where))
 
@@ -208,10 +213,11 @@ def table_c(mods):
         head = (f'\t{{ {c_string(m.name)}, {c_string(m.title)}, '
                 f'{c_string(m.version)},')
         off = f'XI_MOD_{m.name.upper()}_OFF'
-        lines += [f'#ifdef {off}', f'{head} 0, {off} }},', '#else',
-                  f'{head} mod_{m.name}, 0 }},', '#endif']
+        about = f'{c_string(m.description)}, {m.default_off}'
+        lines += [f'#ifdef {off}', f'{head} 0, {off}, {about} }},', '#else',
+                  f'{head} mod_{m.name}, 0, {about} }},', '#endif']
     if not mods:
-        lines.append('\t{ 0, 0, 0, 0, 0 },')
+        lines.append('\t{ 0, 0, 0, 0, 0, 0, 0 },')
     lines += ['};', '', f'const int xi_nmods = {len(mods)};', '']
     return '\n'.join(lines)
 

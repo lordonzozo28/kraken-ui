@@ -49,6 +49,8 @@ return function(windower, h)
         -- Windower has no Shift drag of its own. The texts and images libraries
         -- drag, and only what the addon made draggable.
         ui.text_set(id, 'locked', 1)
+        -- Windower draws all texts over all primitives.
+        ui.text_set(id, 'above', 1)
     end
 
     function text.delete(name)

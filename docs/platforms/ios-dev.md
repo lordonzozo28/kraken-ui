@@ -158,7 +158,9 @@ gamepad, so the game sees an Xbox pad and uses its own button mapping.
 - **Buttons:**
   - the face buttons, with PlayStation's shapes
   - the D-pad, L1/R1, L2/R2 (the macro palette), SELECT and START
+  - L3 beside the D-pad, R3 beside the face buttons
   - Target, above △: the F8 key
+  - up to six shortcuts, above R3: one key that presses two or three buttons in order
 - **Taps:** a quick tap off the controls is a click.
 - **Layout:** a safe area over 600 points high (as on an iPad) gets the tall layout.
   - Phone: the top row along the top, the D-pad upper left, the stick and face buttons in the
@@ -172,8 +174,10 @@ gamepad, so the game sees an Xbox pad and uses its own button mapping.
     anywhere in its box.
   - The lock again, or Done, keeps the layout. Reset puts every group back.
   - Layouts are kept per window shape (phone, iPad) in `Documents/touch-layout.txt`.
-- **Pad:** past the lock (under it in a phone's bar, right of it on an iPad), opens Config > Gamepad
-  (`C_PADCFG`). It hides with the other controls.
+- **Setup:** between Reset and Done, opens `host/mods/padpage.cpp`: which buttons show, the
+  shortcuts, and the interface. Kept in `[controls]` of `mods.cfg` (`host/mods/padset.c`).
+- **Pad / Touch:** at the foot of a phone's bar, right of the lock on an iPad. Switches the touch
+  menus off and on (`C_STYLE`). It hides with the other controls.
 - **Real controllers:** one in use hides the controls and becomes the game's pad. A touch brings
   the controls back.
 - **Back:** a swipe in from the left edge is Escape.

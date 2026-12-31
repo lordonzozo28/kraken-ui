@@ -16,6 +16,9 @@
 #include "../plat.h"
 #include "thunk.h"
 #include "../vfs.h"
+#ifdef FFXI_WII
+#include "load_screen.h"
+#endif
 
 #define INVALID_HANDLE 0xFFFFFFFFu
 #define ERROR_FILE_NOT_FOUND 2u
@@ -411,6 +414,139 @@ int k32_last_macro_file(char *out, size_t n)
 	return k;
 }
 
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
+static struct {
+	char path[96];
+	uint64_t size;
+	uint32_t ms; /* when it opened; 0 none (32 bits: the Wii's atomics) */
+} g_big_file;
+static int64_t g_file_log = -1; /* bytes, 0 off */
+
+/* The part of a game path worth a log line: from the game folder on. */
+static const char *game_part(const char *host)
+{
+	const char *p = strstr(host, "FINAL FANTASY XI/");
+
+	return p ? p + 17 : host;
+}
+
+static void note_big_file(const char *host, PlatFile *f)
+{
+	if (g_file_log < 0) {
+		const char *e = getenv("FFXI_FILE_LOG_KB");
+
+		g_file_log = e && *e ? (int64_t)atoi(e) * 1024 : 0;
+	}
+	if (!g_file_log)
+		return;
+	int64_t size = plat_file_size(f);
+
+	if (size < g_file_log)
+		return;
+	const char *part = game_part(host);
+	uint32_t ms = (uint32_t)(rt_monotonic_ns() / 1000000u) | 1;
+	/* Music streams and some tables reopen one file again and again. */
+	static uint32_t seen[16];
+	static unsigned int next;
+	uint32_t hash = 2166136261u;
+	int known = 0;
+
+	for (const char *c = part; *c; c++)
+		hash = (hash ^ (uint8_t)*c) * 16777619u;
+	for (unsigned int i = 0; i < 16; i++)
+		known |= seen[i] == hash;
+	if (!known)
+		seen[next++ % 16] = hash;
+
+	/* Music reopens its stream all the time and would hide the rest. */
+	if (strncmp(part, "sound/", 6)) {
+		snprintf(g_big_file.path, sizeof(g_big_file.path), "%s", part);
+		g_big_file.size = (uint64_t)size;
+		__atomic_store_n(&g_big_file.ms, ms, __ATOMIC_RELEASE);
+	}
+	if (!known)
+		rt_log("[file] read %s, %.2f MB\n", part, size / 1048576.0);
+}
+
+int k32_last_big_file(char *path, size_t n, uint64_t *size, uint64_t *ms)
+{
+	uint32_t at = __atomic_load_n(&g_big_file.ms, __ATOMIC_ACQUIRE);
+
+	if (!at)
+		return 0;
+	*ms = at;
+	snprintf(path, n, "%s", g_big_file.path);
+	*size = g_big_file.size;
+	return 1;
+}
+#endif
+
+#ifdef FFXI_WII
+#pragma weak xi_load_file /* the tests have no loading screen */
+
+/*
+ * The game's thread waiting for a file is a frame that does not come. What it
+ * waited for each file is summed, and logged past 100 ms at its next open.
+ */
+static struct {
+	char path[48];
+	uint64_t ns, bytes;
+	uint32_t logged;
+} g_game_file;
+
+static void game_file_wait(const char *opened, uint64_t ns, int64_t bytes)
+{
+	if (!gt_is_game())
+		return;
+	if (opened) {
+		if (g_game_file.ns > 100000000u && g_game_file.logged < 200) {
+			g_game_file.logged++;
+			rt_log("[gamefile] the game waited %u ms for %s, %u KB\n",
+			       (unsigned int)(g_game_file.ns / 1000000u),
+			       g_game_file.path,
+			       (unsigned int)(g_game_file.bytes >> 10));
+		}
+		g_game_file.ns = g_game_file.bytes = 0;
+		snprintf(g_game_file.path, sizeof(g_game_file.path), "%s",
+			 game_part(opened));
+	}
+	g_game_file.ns += ns;
+	g_game_file.bytes += bytes > 0 ? (uint64_t)bytes : 0;
+}
+#endif
+
+/*
+ * FFXI_OPEN_LOG=<file>: every file the guest opens, with the milliseconds
+ * since the first, to tell which DATs a model or a zone reads
+ */
+#ifdef XI_DUMP_TOOLS
+static void log_open(const char *path)
+{
+	static FILE *f;
+	static int checked;
+	static uint64_t start;
+
+	if (!checked) {
+		const char *e = getenv("FFXI_OPEN_LOG");
+
+		checked = 1;
+		f = e && *e ? fopen(e, "w") : NULL;
+		start = rt_monotonic_ns();
+	}
+	if (f) {
+		fprintf(f, "%llu %s\n",
+			(unsigned long long)((rt_monotonic_ns() - start) /
+					     1000000),
+			path);
+		fflush(f);
+	}
+}
+#else
+static inline void log_open(const char *path)
+{
+}
+#endif
+
 static void sh_CreateFileA(Guest *g)
 {
 	char host[1400];
@@ -462,6 +598,9 @@ static void sh_CreateFileA(Guest *g)
 	 * Case matching and disk I/O run without the guest lock so the loader
 	 * thread does not stall the game thread.
 	 */
+#ifdef FFXI_WII
+	const uint64_t open_t0 = rt_monotonic_ns();
+#endif
 	IO_UNLOCK();
 	if (mapped == 1)
 		vfs_match_case(host);
@@ -476,11 +615,20 @@ static void sh_CreateFileA(Guest *g)
 		f ? (PlatError)0 :
 		    plat_error(); /* (before gt_lock, which may change it) */
 	IO_LOCK();
+#ifdef FFXI_WII
+	game_file_wait(host, rt_monotonic_ns() - open_t0, 0);
+	if (f && xi_load_file)
+		xi_load_file(game_part(host));
+#endif
 	if (!f) {
 		gt_set_error(win32_error(err));
 		trace_miss("CreateFileA", ARGS(0));
 		RET(INVALID_HANDLE, 7);
 	}
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
+	if (!(flags & PLAT_WRITE))
+		note_big_file(host, f);
+#endif
 #if defined(__SWITCH__)
 	if (keep)
 		dat_keep(f, host);
@@ -488,6 +636,7 @@ static void sh_CreateFileA(Guest *g)
 	note_macro_file(host, access);
 	uint32_t h = k_new(K_FILE, f, file_close);
 	gt_set_error(existed ? ERROR_ALREADY_EXISTS : 0);
+	log_open(ARGS(0));
 	RET(h, 7);
 }
 
@@ -501,13 +650,21 @@ static void sh_ReadFile(Guest *g)
 		gt_set_error(ERROR_INVALID_HANDLE);
 		RET(0, 5);
 	}
+	gheap_file_buffer(ARG(1));
 	uint64_t t0 = rt_monotonic_ns();
 
+#ifdef FFXI_WII
+	if (!gt_is_game())
+		gt_loader();
+#endif
 	gt_unlock(); /* file I/O may block: other guest threads run meanwhile */
 	int64_t got = plat_file_read(f, GUEST_PTR(ARG(1)), n);
 	gt_lock();
 	k32_reads.ns += rt_monotonic_ns() - t0;
 	k32_reads.bytes += got > 0 ? (uint64_t)got : 0;
+#ifdef FFXI_WII
+	game_file_wait(NULL, rt_monotonic_ns() - t0, got);
+#endif
 	if (out)
 		wr32(out, got > 0 ? (uint32_t)got : 0);
 	if (got < 0) {
@@ -791,6 +948,7 @@ static int find_fill(Find *f, uint32_t out)
 	return 1;
 }
 
+static int find_add(Find *f, const char *name);
 static void find_list(Find *f, const char *pattern, int dots);
 
 static void sh_FindFirstFileA(Guest *g)
@@ -825,6 +983,10 @@ static void sh_FindFirstFileA(Guest *g)
 	const char *first = NULL;
 	PlatStat first_st;
 
+	if (!f) {
+		gt_set_error(ERROR_NOT_ENOUGH_MEMORY);
+		RET(INVALID_HANDLE, 2);
+	}
 	/*
 	 * Case matching, single-file stats, and folder listings run without
 	 * the guest lock so loader thread DAT lookups do not block rendering.
@@ -843,10 +1005,10 @@ static void sh_FindFirstFileA(Guest *g)
 		if (sep && plat_stat(one, &first_st)) {
 			*sep = 0;
 			snprintf(f->dir_host, sizeof(f->dir_host), "%s", one);
-			f->names = (char **)malloc(sizeof(*f->names));
-			f->names[f->n++] = strdup(sep + 1);
-			f->next = 1;
-			first = f->names[0];
+			if (find_add(f, sep + 1)) {
+				f->next = 1;
+				first = f->names[0];
+			}
 		}
 	}
 	if (!first && dir_map) {
@@ -860,10 +1022,10 @@ static void sh_FindFirstFileA(Guest *g)
 				 plat_path_sep, pattern);
 			if ((!one_map || strcmp(host, one) != 0) &&
 			    plat_stat(host, &first_st)) {
-				f->names = (char **)malloc(sizeof(*f->names));
-				f->names[f->n++] = strdup(pattern);
-				f->next = 1;
-				first = f->names[0];
+				if (find_add(f, pattern)) {
+					f->next = 1;
+					first = f->names[0];
+				}
 			}
 		}
 		if (!first)
@@ -894,6 +1056,24 @@ static void sh_FindFirstFileA(Guest *g)
 	RET(k_new(K_FIND, f, find_close), 2);
 }
 
+/* Adds a name to the list. Returns 0 when out of memory, with it left out. */
+static int find_add(Find *f, const char *name)
+{
+	if (!(f->n % 64u)) {
+		char **names = (char **)realloc(
+			f->names, (f->n + 64u) * sizeof(*f->names));
+
+		if (!names)
+			return 0;
+		f->names = names;
+	}
+	f->names[f->n] = strdup(name);
+	if (!f->names[f->n])
+		return 0;
+	f->n++;
+	return 1;
+}
+
 /* the folder's names matching pattern (and . and .. when dots), into f; f->listed -1 when it can't be opened */
 static void find_list(Find *f, const char *pattern, int dots)
 {
@@ -903,28 +1083,18 @@ static void find_list(Find *f, const char *pattern, int dots)
 		return;
 	}
 	f->listed = 1;
-	unsigned cap = 0;
 	if (dots)
 		for (int k = 0; k < 2; ++k)
-			if (wild(pattern, k ? ".." : ".")) {
-				if (f->n == cap)
-					f->names = (char **)realloc(
-						f->names,
-						(cap = cap ? cap * 2 : 64) *
-							sizeof *f->names);
-				f->names[f->n++] = strdup(k ? ".." : ".");
-			}
+			if (wild(pattern, k ? ".." : "."))
+				find_add(f, k ? ".." : ".");
 	for (const char *e; (e = plat_dir_next(d));) {
 		char gname[300];
 		to_guest_name(e, gname, sizeof gname);
 		if (!wild(pattern,
 			  gname)) /* without wildcards: a case-insensitive name match */
 			continue;
-		if (f->n == cap)
-			f->names = (char **)realloc(f->names,
-						    (cap = cap ? cap * 2 : 64) *
-							    sizeof *f->names);
-		f->names[f->n++] = strdup(e);
+		if (!find_add(f, e))
+			break;
 	}
 	plat_dir_close(d);
 }

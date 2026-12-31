@@ -1,0 +1,24 @@
+--- first
+[chat 207] addon: loaded ipctest (windower)
+[chat 207] addon: loaded send (windower)
+[game] /echo own name
+[game] /echo all
+[game] /echo job
+[game] /echo zone
+[chat 1] ipc: 42
+[chat 207] addon: unloaded send
+[chat 207] addon: unloaded ipctest
+--- second
+[chat 207] addon: loaded ipctest (windower)
+[chat 207] addon: loaded send (windower)
+[chat 1] ipc: a\000b\255\010
+[chat 1] ipc: 
+[chat 1] ipc: 42
+[game] /echo one name
+[game] /echo all
+[game] /echo others
+[game] /echo job
+[game] /echo zone
+[game] /ma "Cure IV" <t>
+[chat 207] addon: unloaded send
+[chat 207] addon: unloaded ipctest

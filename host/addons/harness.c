@@ -51,6 +51,8 @@
 
 #include "addons.h"
 #include "../../runtime/portable/winapi/dinput.h"
+#include "../svc/ipc.h"
+#include "../svc/peers.h"
 #include "../texcache.h"
 #include "build.h"
 #include "gthread.h"
@@ -364,6 +366,8 @@ static void harness_frame(void)
 	xi_patch_watch();
 	xi_chat_frame();
 	xi_cmd_frame();
+	ipc_frame();
+	peers_frame();
 	addons_frame();
 }
 
@@ -477,6 +481,8 @@ int addons_harness(const char *script)
 	}
 	fclose(f);
 	addons_shutdown();
+	peers_shutdown();
+	ipc_shutdown();
 	/* Print the chat lines that unload queued. */
 	xi_chat_frame();
 	gt_unlock();

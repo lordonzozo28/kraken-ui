@@ -1,0 +1,8 @@
+{
+  "name": "tparty",
+  "title": "TParty",
+  "description": "Your party's TP, and your target's HP percent.",
+  "version": "1.0",
+  "platforms": ["*"],
+  "default": "off"
+}

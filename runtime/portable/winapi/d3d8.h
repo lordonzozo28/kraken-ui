@@ -71,6 +71,17 @@ uint32_t d3d8_capture_result(uint32_t *w, uint32_t *h, uint32_t *format,
 /* Adds a texture pack: <dir>/<hash>_<w>x<h>.dds replacements for the game's textures (see d3d8.c,
  * tools/make_texpack.py). Before the device is created. */
 void d3d8_texture_pack(const char *dir);
+/* The same for XI on Anything's own pack, which Font Textures can leave out. */
+void d3d8_texture_pack_own(const char *dir);
+/*
+ * Font Textures: our own pack's entries, all but the glyph ones that High Res
+ * Glyphs holds. Vector Status Icons: the texture source. Both take at each
+ * texture's next draw.
+ */
+void d3d8_set_font_textures(int on);
+int d3d8_font_textures(void);
+void d3d8_set_vector_icons(int on);
+int d3d8_vector_icons(void);
 /* A texture source: replacements drawn at run time. fn sees the first level of each texture of 64x64
  * or less as the game uploads it (w x h, D3DFORMAT format, rows pitch bytes apart) and returns a
  * malloc'd A8R8G8B8 image *size x *size (a power of two) to draw with instead, or NULL. It is asked
@@ -79,6 +90,64 @@ typedef uint8_t *(*D3d8TextureSource)(uint32_t w, uint32_t h, uint32_t format,
 				      const uint8_t *level0, uint32_t pitch,
 				      uint32_t *size);
 void d3d8_set_texture_source(D3d8TextureSource fn);
+/*
+ * A skin for the interface (host/svc/skin.h).
+ *
+ * texture sees the interface's sheets as the game uploads them, by the FNV-1a
+ * hash of their first level: square ones of 32 to 256 texels, and the
+ * 1024x2048 font. It sets *id to 1 to 255 for a sheet it wants, else leaves
+ * it 0. Up to 128 texels it may also return a malloc'd A8R8G8B8 image
+ * *size x *size (a power of two) to draw instead. The skin wins over texture
+ * packs.
+ *
+ * quad sees each interface quad drawn with a sheet it wanted, and returns
+ * D3D8_SKIN_* flags. With LATER it takes the quad over: flush is called before
+ * anything else is drawn, for it to draw its own in that place with
+ * d3d8_skin_emit. All three may run on the draw worker.
+ */
+/* How a quad goes on what is there: over it, added to it or taken from it. */
+enum d3d8_skin_blend {
+	D3D8_SKIN_OVER,
+	D3D8_SKIN_ADD,
+	D3D8_SKIN_TAKE,
+};
+struct d3d8_skin_quad {
+	/* top left, top right, bottom left, bottom right */
+	float x[4], y[4];
+	float u[4], v[4]; /* in texels, read only */
+	uint32_t argb[4];
+	float z, rhw;
+	uint32_t color; /* the first corner's, as it shows. Read only */
+	float sx, sy; /* pixels of the target to a unit of x, y. Read only */
+	enum d3d8_skin_blend blend; /* used only by d3d8_skin_emit */
+};
+enum {
+	D3D8_SKIN_DROP = 1, /* do not draw it */
+	D3D8_SKIN_BLEND = 2, /* blend by its alpha, whatever the game set */
+	D3D8_SKIN_LATER = 4, /* do not draw it, and call flush */
+};
+struct d3d8_skin {
+	uint8_t *(*texture)(uint64_t hash, uint32_t w, uint32_t h,
+			    uint32_t format, const uint8_t *level0,
+			    uint32_t pitch, uint32_t *size, int *id);
+	int (*quad)(int id, struct d3d8_skin_quad *q);
+	void (*flush)(void);
+};
+/* NULL for none. Setting it again asks for every texture again. */
+void d3d8_set_skin(const struct d3d8_skin *skin);
+/*
+ * The skin's own image, D3D8_SKIN_ATLAS square. Writes B, G, R, A bytes to a
+ * part of it, or with bgra NULL starts a new empty one. 0 on failure.
+ */
+enum { D3D8_SKIN_ATLAS = 2048 };
+int d3d8_skin_atlas(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+		    const uint8_t *bgra);
+/*
+ * Draws quads of that image. argb multiplies it: 0xffffffff leaves it alone.
+ * The colours must already be multiplied by their alpha, which must be 0 for
+ * any blend but D3D8_SKIN_OVER.
+ */
+void d3d8_skin_emit(const struct d3d8_skin_quad *q, uint32_t n);
 /* The game is loading one of its water models (host64's hook on the model loader): 1 before, 0 after.
  * The vertex buffers made meanwhile are the model's, and draws from them are drawn as water. */
 void d3d8_water_loading(int on);
@@ -169,6 +238,12 @@ GfxBuf *d3d8_world_vbuf(uint32_t iface, uint32_t *size);
 GfxBuf *d3d8_world_ibuf(uint32_t iface, uint32_t *size, uint32_t *index_size);
 /* a vertex or index buffer's guest memory (what the game wrote into it), 0 before its first lock */
 uint32_t d3d8_world_vmem(uint32_t iface, uint32_t *size);
+/*
+ * A 2D texture's largest level no wider or taller than max, in guest
+ * memory (its D3D format, size and bytes), or 0. For the zone dump.
+ */
+uint32_t d3d8_world_texmem(uint32_t iface, uint32_t max, uint32_t *format,
+			   uint32_t *width, uint32_t *height, uint32_t *bytes);
 int d3d8_world_begin(uint32_t vp[6], uint32_t game_vp[6]);
 /*
  * With the worker on (FFXI_D3D_WORKER=1), the work after a batch belongs to the
@@ -193,8 +268,13 @@ int d3d8_world_ibuf_info(uint32_t iface, uint32_t *size, uint32_t *index_size);
 int d3d8_world_sampler_front(GfxSampler *out);
 void d3d8_world_sampler_fix(uint32_t iface, GfxSampler *s);
 /* the scene renderer drew the world into the current target with this camera: a scene for the effects (scene.c) */
+/*
+ * zone_fog: the zone's fog start and end, then its color. NULL when only
+ * characters were drawn.
+ */
 void d3d8_world_scene(const float view[16], const float proj[16],
-		      const uint32_t vp[6], uint32_t zone_items);
+		      const uint32_t vp[6], uint32_t zone_items,
+		      const float *zone_fog);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 
 /*
@@ -458,6 +538,16 @@ const struct D3d8NativeBackend *d3d8_native_backend_get(void);
 void d3d8_host_rs(uint32_t state, uint32_t value); /* SetRenderState */
 void d3d8_host_tss(uint32_t stage, uint32_t type,
 		   uint32_t value); /* SetTextureStageState */
+int d3d8_host_plain_cube(uint32_t iface);
+/*
+ * The draws that follow are an effect's own (1), not of the town's models: how
+ * exactly GX lights them does not show.
+ */
+void d3d8_host_effect(int on);
+/* gfx_sky */
+void d3d8_host_sky(int on);
+/* gfx_feedback_hold */
+void d3d8_host_scene_hold(int on);
 void d3d8_host_texture(uint32_t stage, uint32_t iface); /* SetTexture */
 void d3d8_host_light(
 	uint32_t index,
@@ -575,6 +665,16 @@ int d3d8_native_shadow(struct GfxNative *g);
  * (references as SetTexture and SetStreamSource keep them), and the first
  * difference between two copies named in what ("rs[60]"...; 0: none).
  */
+/*
+ * What a character's shape pass changes of the device, kept and put back by
+ * value: far less than d3d8_state_save, and what did not change stays known.
+ */
+struct D3d8Kept {
+	uint32_t rs[17], tss[3][10], tex[2], stream[3], stride[3], ib, base, vs;
+	uint32_t world[16], view[16], proj[16], tex0[16];
+};
+void d3d8_host_keep(struct D3d8Kept *k);
+void d3d8_host_put(const struct D3d8Kept *k);
 uint32_t d3d8_state_bytes(void);
 void d3d8_state_save(void *out);
 /*
@@ -589,6 +689,13 @@ int d3d8_lightcache_set(int on);
 int d3d8_lightcache_get(void);
 int d3d8_lightcache_dry_get(void);
 void d3d8_lightcache_stats(uint64_t out[3]);
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+/*
+ * Live guest copies of Direct3D resources, in KB and objects: vertex buffers,
+ * index buffers, then texture levels and surfaces. Read without a lock.
+ */
+void d3d8_copies(uint32_t kb[3], uint32_t n[3]);
+#endif
 void d3d8_lightcache_reset(void);
 extern void (*d3d8_lightcache_extra)(uint64_t out[3]);
 void d3d8_state_load(const void *in);
@@ -1015,6 +1122,11 @@ struct D3d8CpktFns {
 	 * (gfx_gx.c cpkt_mem)
 	 */
 	void *(*alloc)(size_t bytes);
+	int (*prepare)(uint64_t key, const float wv[16],
+		       const struct GfxDraw *d);
+	/* run, for a mesh's later groups: what they share is not asked */
+	int (*more)(const struct GfxNative *g, void *rec,
+		    const struct D3d8CpktIn *in);
 };
 /*
  * taken's why: none taken for the budget (armed again at the next miss), for
@@ -1040,6 +1152,22 @@ int d3d8_cpkt_get(void);
  * cpktpal; counted as the gate "palette off")
  */
 void d3d8_cpkt_palette(int on);
+/*
+ * FFXI_GX_CHARS_FAST: work a character group does again although nothing it
+ * reads has changed. 1 is gxchars.c's (gxc_pal_fast). 2 leaves the matrix of a
+ * reflection cube GX never samples out of a palette group's tag. 4 holds the
+ * checks of the last hit while its segment is open. 8 draws a mesh's groups
+ * from one check (d3d8_chars_mesh). 16 starts GX again for a hit that finds it
+ * changed by another target's draws, and draws the hit.
+ */
+enum {
+	D3D8_CHARS_POSE = 1,
+	D3D8_CHARS_CUBE = 2,
+	D3D8_CHARS_HOLD = 4,
+	D3D8_CHARS_MESH = 8,
+	D3D8_CHARS_RETAKE = 16
+};
+void d3d8_chars_fast(uint32_t bits);
 enum {
 	/* (struct D3d8CpktFront.gate's "palette off") */
 	/*
@@ -1055,6 +1183,66 @@ enum {
  */
 int d3d8_chars_group(const struct GfxNative *g, uint32_t draws, uint32_t verts,
 		     void **ways);
+
+/*
+ * D3D8_CHARS_MESH: a mesh's groups in one call, as the PS2 links a mesh's fixed
+ * list. host/gxchars.c gives each group with what its records set; the device
+ * holds the rest (the shader, the streams, the lights). What the groups share
+ * is asked once. Each group's packet is still named by all it depends on, so a
+ * texture made again or a record given back is a miss.
+ */
+struct D3d8MeshGroup {
+	/* struct GfxNative's list, pal_seg, nops, idx_all and idx_top */
+	void **list;
+	uint32_t seg, nops, idx, top;
+	void **ways;
+	uint32_t tfactor;
+	uint32_t tex[2]; /* the stages' textures */
+	uint8_t keep; /* stage 1's texture is the one bound */
+	uint8_t textured; /* stage 0 reads its texture */
+	uint8_t shine; /* stage 1 is the reflection's */
+};
+/* stage 1's states for a plain or a reflecting material, as the walk's */
+static inline uint32_t d3d8_mesh_stage(int shine, uint32_t type)
+{
+	switch (type) {
+	case 1:
+		return shine ? 0x12 : 5;
+	case 3:
+	case 6:
+		return shine ? 2 : 3;
+	case 4:
+		return shine ? 7 : 6;
+	case 11:
+		return shine ? 0x30001 : 0;
+	case 24:
+		return shine ? 3 : 0;
+	}
+	return 0;
+}
+/*
+ * Whether a mesh may be drawn so: 0 no, 1 yes, 2 as a dry check: its groups are
+ * only noted, and the walk that must follow is compared with them.
+ */
+int d3d8_chars_mesh_begin(void);
+/*
+ * x: the mesh's arrays. Returns how many groups were drawn, from the first. The
+ * walk draws the rest.
+ */
+uint32_t d3d8_chars_mesh(const struct GfxNative *x,
+			 const struct D3d8MeshGroup *g, uint32_t n);
+/* the dry check's walk is over; what: a difference the caller found, or NULL */
+void d3d8_chars_mesh_end(const char *what);
+/* why a mesh's run stopped (struct D3d8CpktFront.mesh_stop) */
+enum {
+	D3D8_MESH_GATE = 0, /* a gate, the stages or the lights */
+	D3D8_MESH_SET, /* its light set not known yet */
+	D3D8_MESH_TEXTURE,
+	D3D8_MESH_WAY, /* no way of the group's name */
+	D3D8_MESH_SCENE,
+	D3D8_MESH_REFUSED, /* the back end */
+	D3D8_MESH_STOPS
+};
 struct D3d8CpktFront {
 	uint64_t groups, hits, misses, ways_made, ways_bytes, bound, rebound,
 		way_full;
@@ -1095,6 +1283,10 @@ struct D3d8CpktFront {
 	uint64_t ways_live, ways_freed, ways_pool_bytes, front_bytes;
 	char dry_first[200];
 	uint32_t rset_ids;
+	uint64_t held; /* hits that took the last one's checks */
+	/* D3D8_CHARS_MESH: runs asked, drawn whole, their groups, the stops */
+	uint64_t meshes, mesh_whole, mesh_groups, mesh_stop[D3D8_MESH_STOPS];
+	uint64_t mesh_ns, mesh_dry;
 };
 /*
  * the "scene" misses' reasons (struct D3d8CpktFront.scene_why), NULL past the
@@ -1317,6 +1509,33 @@ void d3d8_zgx_self(int on);
  */
 unsigned int d3d8_zgx_make(const struct D3d8ZgxOwe *at, uint32_t prim,
 			   uint32_t count, void *mat, int market);
+/* market: the draw's light is in its colours already (d3d8_zgx_own_light) */
+enum { D3D8_ZGX_OWN = 2 };
+unsigned int d3d8_zgx_own_light(const struct D3d8ZgxOwe *at, const float wv[16],
+				uint32_t which, uint32_t *words, uint32_t n,
+				uint32_t *worst);
+/* a draw's enabled lights: each one's key, place and range (-1: everywhere) */
+enum { D3D8_OWN_LAMPS = 16 };
+struct D3d8OwnLamps {
+	uint64_t base, key[D3D8_OWN_LAMPS];
+	float at[D3D8_OWN_LAMPS][3], range[D3D8_OWN_LAMPS];
+	uint32_t n;
+};
+void d3d8_own_lamps(uint32_t sun_slot, const uint32_t *sun, uint32_t pass,
+		    struct D3d8OwnLamps *o);
+uint64_t d3d8_own_reach(const struct D3d8OwnLamps *o, const float world[16],
+			const float *box, uint32_t *which);
+/*
+ * the light of State's draw in the world's own space, of the lights that reach
+ * its box, and the keys of its world and that light. 0: more lights than the
+ * device has
+ */
+struct D3d8OwnLight {
+	uint64_t place, light;
+	uint32_t n, lights[8][26]; /* D3DLIGHT8s */
+	float world[16];
+};
+int d3d8_own_light(struct D3d8OwnLight *o, const float *box);
 void d3d8_zgx_market_enable(int on);
 int d3d8_zgx_market_locked(uint32_t vb);
 /*
@@ -1362,13 +1581,8 @@ struct D3d8ZgxStats {
 	uint64_t lmakes, lmade_refused;
 };
 void d3d8_zgx_stats(struct D3d8ZgxStats *out);
-/*
- * the passes' identities kept a pass each, made as passes are met (16 at most):
- * ok (or NULL) asked before one is allocated, 0 refusing it (the segment
- * refused: the old way); the bytes they hold, how many, the refusals for room
- */
-void d3d8_zgx_room_hook(int (*ok)(uint32_t bytes));
-uint32_t d3d8_zgx_pass_bytes(uint32_t *passes, uint64_t *refused);
+/* the passes' table: its bytes, how many it has, the new ones since last */
+uint32_t d3d8_zgx_pass_bytes(uint32_t *passes, uint32_t *made);
 void d3d8_zgx_half(int half);
 int d3d8_zgx_shaders_held(
 	uint32_t vs,

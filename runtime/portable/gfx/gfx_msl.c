@@ -1439,6 +1439,11 @@ static void emit_fs_signature(Sb *b, const GfxFsKey *k, const GfxVsKey *vk)
 	}
 }
 
+static int depth_only(const Sb *b, const GfxFsKey *k)
+{
+	return b->glsl == 1 && k->depth_only;
+}
+
 static void emit_fs_tail(Sb *b, const GfxFsKey *k, const char *col)
 {
 	if (k->alpha_func && k->alpha_func != 8) {
@@ -1452,6 +1457,10 @@ static void emit_fs_tail(Sb *b, const GfxFsKey *k, const char *col)
 				b,
 				"  if (!(rint(saturate(%s.a) * 255.0) %s u.params.y)) discard_fragment();\n",
 				col, cmp[k->alpha_func]);
+	}
+	if (depth_only(b, k)) {
+		sb_printf(b, "}\n");
+		return;
 	}
 	if (k->fog) {
 		if (k->fog == 4)
@@ -1906,7 +1915,8 @@ static char *glsl_generate(int dialect, const GfxVsKey *vk, const GfxFsKey *fk,
 				"layout(set = 0, binding = %d) uniform sampler%s tx%d;\n",
 				8 + i, t == 2 ? "Cube" : "2D", i);
 	}
-	sb_printf(&b, "layout(location = 0) out vec4 oc;\n");
+	if (!depth_only(&b, fk))
+		sb_printf(&b, "layout(location = 0) out vec4 oc;\n");
 	if (fk->prog) {
 		emit_fs_signature(&b, fk, vk);
 		if (!gfx_msl_ps1(&b, fk, ps_tokens))

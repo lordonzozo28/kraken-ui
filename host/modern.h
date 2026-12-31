@@ -35,6 +35,11 @@ typedef struct ModernSetup {
 /* Reads modern.cfg. The command line wins over it. */
 void modern_init(const ModernSetup *setup);
 /*
+ * Config > Interface > Font Textures, as modern.cfg in data_dir (NULL: the
+ * default folder) has it. The sign-in screen needs it before modern_init.
+ */
+int modern_font_textures(const char *data_dir);
+/*
  * Called from the Present hook on the game's thread. Adds the items and pages
  * to the game's menus once its menu data is loaded, and again if it reloads.
  */
@@ -68,6 +73,8 @@ int xi_config_want(int id);
  * scale. Applied between frames, as when Config > Display picks a size.
  */
 void modern_window_size(int w, int h, int menu_w, int menu_h);
+/* The interface's size, in its own pixels. */
+void modern_menu_size(int *w, int *h);
 /* The UI Scale the player picked, from data_dir's modern.cfg. 0 if none. */
 float modern_saved_ui_scale(const char *data_dir);
 
@@ -93,7 +100,9 @@ typedef struct ModernAddons {
 		int i,
 		int on); /* loads or unloads on the next frame, and remembers it */
 	void (*seen)(void); /* the page closed: clears every is_new */
-	int (*restart)(int i); /* NULL, or set takes effect at the next start */
+	/* NULL, or 1 if i has a settings window, and opens it */
+	int (*settings)(int i);
+	void (*open_settings)(int i);
 } ModernAddons;
 
 /*
@@ -108,6 +117,14 @@ void modern_set_addons(const ModernAddons *ops);
  * sign-in screen).
  */
 void modern_open_gamepad(void);
+int modern_gamepad_open(void); /* nonzero while it is up */
+/*
+ * Config > Shadows (58) as the player set it. The host holds the game's
+ * value at Off while the sun's shadows draw; a set while held is kept for
+ * when it lets go. -1 before there is a Config. Game thread.
+ */
+int modern_shadows(void);
+void modern_set_shadows(int v);
 
 /*
  * Tests' hold on Config's rows (/menu). modern_menu_set sets the first row
@@ -128,7 +145,8 @@ void modern_pad_window_frame(void); /* each frame it is up, before drawing */
 /*
  * Row i, from 0. Returns its label, or NULL past the last row. kind is 0 for a
  * heading, 1 for a game function (its button), 2 for a stick axis (the
- * controller's own, host/padmap.c). help gets the row's help line.
+ * controller's own, host/padmap.c), 3 for the reset (modern_pad_set does it).
+ * help gets the row's help line.
  */
 const char *modern_pad_row(int i, int *kind, const char **help);
 int modern_pad_choices(int i);
@@ -139,6 +157,43 @@ void modern_pad_record(
 	int i); /* the next button or stick push becomes row i; -1 stops */
 int modern_pad_recording(void); /* the row being recorded, or -1 */
 const char *modern_pad_device(void); /* the controller's name, NULL with none */
+
+/*
+ * Config > Advanced's pages for a screen that draws them itself (the touch
+ * menu, host/mods/settings.cpp), in the Advanced list's order. Game thread.
+ * No pages until the menus are in.
+ */
+enum ModernRowKind {
+	MODERN_ROW_HEAD, /* names the rows under it */
+	MODERN_ROW_SWITCH, /* value 0 or 1 */
+	MODERN_ROW_CHOICE, /* value: one of opts, -1 for none */
+	MODERN_ROW_RANGE, /* value 0..n, text the setting */
+	MODERN_ROW_STEP, /* text the value; steps back and on */
+	MODERN_ROW_BUTTON, /* one thing to do */
+};
+
+struct ModernRow {
+	enum ModernRowKind kind;
+	const char *label, *help;
+	int value, n;
+	const char *const *opts;
+	char text[20];
+};
+
+int modern_pages(void);
+const char *modern_page_title(int p, const char **help);
+/* Bracket a page's time on screen. Closing it saves. */
+void modern_page_show(int p);
+void modern_page_done(int p);
+void modern_page_frame(int p);
+/* Row i of page p. Returns 0 past the last. */
+int modern_page_row(int p, int i, struct ModernRow *out);
+/*
+ * Sets a switch or a choice to v, steps a range or a step row by v (-1 or 1),
+ * or presses a button. A step row of the Gamepad page takes 0: it records
+ * the next button pressed. Returns 1 if it opened a mod's own window.
+ */
+int modern_page_set(int p, int i, int v);
 
 /* The game's Config setter, wrapped to follow its volumes (modern.c). */
 extern GuestFn rt_wrap_config_set;

@@ -3,6 +3,7 @@
 #include "../../runtime/portable/winapi/d3d8.h"
 #include "../../runtime/portable/winapi/user32.h"
 #include "panel.h"
+#include "undo.h"
 
 static SDL_Scancode g_close_key;
 static int (*g_close_open)(void);
@@ -50,9 +51,19 @@ static int closer(int scancode, int mods)
 	return g_close_open && g_close_open();
 }
 
+static void undo(void *open, void *unused)
+{
+	(void)unused;
+	if ((void *)g_close_open != open)
+		return;
+	g_close_open = NULL;
+	user32_box_closer = NULL;
+}
+
 void panel_close_key(const char *key, int (*open)(void))
 {
 	g_close_key = SDL_GetScancodeFromName(key);
 	g_close_open = open;
 	user32_box_closer = g_close_key != SDL_SCANCODE_UNKNOWN ? closer : NULL;
+	undo_add(undo, (void *)open, NULL);
 }

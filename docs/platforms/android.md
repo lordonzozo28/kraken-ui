@@ -41,7 +41,11 @@ the phone still waits for you to tap Sign in.
 
 - **Touch:** a gamepad over the game, from the sign-in screen on. The left stick starts where your
   thumb lands, a drag elsewhere turns the camera, and a quick tap is a click. The lock beside the
-  gamepad button lets you drag the controls where you want them. Pad opens Config > Gamepad.
+  gamepad button lets you drag the controls where you want them.
+- **Pad and Touch:** the button at the foot of the left bar switches between the controller with the
+  game's own menus and the touch menus.
+- **Controller setup:** tap the lock, then Setup. Turn single buttons on or off, and make up to six
+  shortcuts that press two or three buttons from one key.
 - **A controller** hides the touch controls; a touch brings them back. Config > Gamepad's Sticks
   rows fix a controller whose sticks read wrong.
 - **Keyboard:** the on-screen keyboard shows on the sign-in fields and while you type in the chat
@@ -51,7 +55,7 @@ the phone still waits for you to tap Sign in.
 ## Settings and logs
 
 Config > Advanced has Display, Interface and Gamepad. Graphics, Shadows, Lighting, Atmosphere and
-Water are not in the Android build, and Addons shows only with `--android-addons 1` in `run.args`.
+Water are not in the Android build. `--android-addons 0` in `run.args` turns the addons and the mods off.
 
 The log and settings are in `/sdcard/Android/data/com.rubymatrix.xionanything/files/data`:
 

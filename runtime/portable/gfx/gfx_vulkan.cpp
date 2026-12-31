@@ -229,7 +229,7 @@ struct Context {
 #if defined(FFXI_ANDROID_VULKAN)
 	void *androidNativeWindow = nullptr;
 	uint64_t androidGeneration = 0, androidRetryAfter = 0,
-		 androidLastWsiLog = 0;
+		 androidLastWsiLog = 0, androidStalledSince = 0;
 	bool androidSurfaceLost = false, androidWatchInstalled = false;
 #endif
 	VkDescriptorSetLayout descriptorLayout = VK_NULL_HANDLE;
@@ -3637,6 +3637,13 @@ void gfx_set_targets(GfxTex *color, uint32_t face, uint32_t level,
 	guarded([&] {
 		if (color)
 			subresource(color, face, level);
+		// D3D8 draws with a depth surface smaller than the color target.
+		// The menus do this when the front end enlarges their target.
+		// Vulkan cannot attach that pair, so draw without depth.
+		if (color && depth &&
+		    (depth->w < mip_size(color->w, level) ||
+		     depth->h < mip_size(color->h, level)))
+			depth = nullptr;
 		logicalTarget = { color, face, level, depth };
 		if (visibility_target(logicalTarget))
 			return;
@@ -3883,11 +3890,24 @@ void gfx_present(GfxTex *backbuffer)
 				return;
 			}
 			if (result == VK_TIMEOUT || result == VK_NOT_READY) {
+				// A frame that failed after its acquire keeps
+				// its image. Once all are kept no acquire can
+				// succeed, so start over with a new swapchain.
+				uint64_t now = gfx_now_ns();
+				if (!g.androidStalledSince)
+					g.androidStalledSince = now;
+				if (now - g.androidStalledSince >=
+				    1000000000ull) {
+					g.androidStalledSince = 0;
+					android_wsi_retry("no image for 1 s");
+					android_reset_wsi();
+				}
 				android_defer_present(started);
 				return;
 			}
 			check(result, "vkAcquireNextImageKHR");
 		}
+		g.androidStalledSince = 0;
 		if (result == VK_SUBOPTIMAL_KHR)
 			g.swapReview = true;
 #else

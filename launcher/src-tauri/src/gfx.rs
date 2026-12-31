@@ -82,7 +82,7 @@ fn merge(reported: Option<Vec<Backend>>) -> Backends {
 
 /// `host --features`, given a few seconds. A client too old to know the option would try to start
 /// the game instead; it is stopped and taken as listing nothing.
-fn features(host: &Path) -> Option<String> {
+pub fn features(host: &Path) -> Option<String> {
     let mut cmd = Command::new(host);
     cmd.arg("--features").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(dir) = host.parent() {
@@ -94,6 +94,12 @@ fn features(host: &Path) -> Option<String> {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let mut child = cmd.spawn().ok()?;
+    // read as it is written: a full pipe would hold the client up
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).ok().map(|_| out)
+    });
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -106,9 +112,7 @@ fn features(host: &Path) -> Option<String> {
             }
         }
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    Some(out)
+    reader.join().ok()?
 }
 
 /// The back ends for Settings, from the client at `host`.

@@ -501,8 +501,10 @@ def apt_line(lock, groups, exact=False):
         for p in lock['apt']['packages']
         if p['group'] in groups
     ]
+    # without the snapshot here too, only the live archive's versions count
+    only = ['--snapshot', lock['apt']['snapshot'], '--allow-downgrades']
     return (sudo() + ['apt-get', 'install', '-y', '--no-install-recommends'] +
-            (['--allow-downgrades'] if exact else []) + names)
+            (only if exact else []) + names)
 
 
 def pip_line(lock, only_missing):

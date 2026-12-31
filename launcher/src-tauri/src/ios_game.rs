@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter, Manager};
 type Play = unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int;
 
 /// The app's game library for the install at `game`: Frameworks/XIGame-<build>.dylib.
-fn library_for(game: &str) -> Result<PathBuf, String> {
+pub fn library_for(game: &str) -> Result<PathBuf, String> {
     let build = crate::gamever::host64_build(Path::new(game))?.ok_or("This version of the game can't be played with the app yet.")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let lib = exe.parent().unwrap_or(Path::new(".")).join("Frameworks").join(format!("XIGame-{build}.dylib"));

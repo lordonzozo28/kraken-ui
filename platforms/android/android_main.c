@@ -155,7 +155,8 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char **argv)
 	fprintf(stderr,
 		"[android] renderer=android-cpp; optional keyed readback and NEON geometry\n");
 	/* defaults: every optional path off; the --android-* options below override them */
-	setenv("FFXI_ADDONS", "0", 1);
+	/* on: the native mods and the touch UI draw through the addon host */
+	setenv("FFXI_ADDONS", "1", 1);
 	setenv("FFXI_PROFILE", "0", 1);
 	setenv("FFXI_FX", "0", 1);
 	setenv("FFXI_DISCORD", "0", 1);

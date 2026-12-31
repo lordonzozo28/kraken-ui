@@ -282,6 +282,37 @@ static void rt_faces_mips(void)
 	gfx_tex_destroy(t);
 }
 
+/*
+ * A depth surface smaller than its color target. The menus draw this way
+ * when the front end enlarges their target (d3d8.c native_size).
+ */
+static void small_depth(void)
+{
+	uint32_t vp[] = { 0, 0, 32, 32, 0, 0x3f800000 };
+	uint32_t expected[1024];
+	GfxTex *ds = new_tex(GFX_TEX_2D, 75, 16, 16, 1, GFX_USE_DEPTH);
+	GfxDraw d;
+	struct vertex v[4];
+
+	begin(32, 32);
+	gfx_set_targets(target, 0, 0, ds);
+	gfx_clear(0, NULL, 3, 0xff101820, 1, 0, vp);
+	ui_color(&d);
+	d.fill = 3;
+	d.depth.zenable = d.depth.zwrite = 1;
+	d.depth.zfunc = 4;
+	rectangle(v, 7.5f, 31.5f, 0xff73ac59);
+	d.data[0] = v;
+	d.size[0] = sizeof(v);
+	gfx_draw(&d);
+	for (unsigned int y = 0; y < 32; y++)
+		for (unsigned int x = 0; x < 32; x++)
+			expected[y * 32 + x] = x >= 8 ? 0xff73ac59 : 0xff101820;
+	compare("depth-smaller-than-color", expected, 0);
+	gfx_set_targets(target, 0, 0, NULL);
+	gfx_tex_destroy(ds);
+}
+
 int main(void)
 {
 	gfx_set_sync_pipelines(1);
@@ -296,6 +327,7 @@ int main(void)
 	for (unsigned mode = 0; mode < 6; mode++)
 		indexed(mode);
 	rt_faces_mips();
+	small_depth();
 	gfx_finish();
 	if (target)
 		gfx_tex_destroy(target);

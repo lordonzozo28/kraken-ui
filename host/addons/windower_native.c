@@ -44,6 +44,7 @@
 
 #include "build.h"
 #include "host.h"
+#include "../../runtime/portable/winapi/dsound.h"
 
 #include "lauxlib.h"
 #include "lua.h"
@@ -533,6 +534,7 @@ static int l_play_sound(lua_State *L)
 	SDL_AudioStream *st = SDL_OpenAudioDeviceStream(
 		SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
 	if (st) {
+		SDL_SetAudioStreamGain(st, dsound_muted() ? 0.0f : 1.0f);
 		SDL_PutAudioStreamData(st, buf, (int)len);
 		SDL_FlushAudioStream(st);
 		SDL_ResumeAudioStreamDevice(st);

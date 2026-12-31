@@ -2504,7 +2504,9 @@ static uint64_t market_fixture(int point, float lamp_x, float range,
 			   (float)(i / 2) * 0.5f, (float)(i & 1));
 	memcpy(guest, rt_guest_base + MEM_B, bytes);
 	setenv("FFXI_GX_ZONE", "1", 1);
+	setenv("FFXI_GX_ZONE_POSITIONS", "1", 1);
 	gxzone_setup();
+	unsetenv("FFXI_GX_ZONE_POSITIONS");
 	gxzone_frame();
 	const struct GfxNative *x = g_zone(VB_B, MEM_B, bytes, 0, 5, n - 2);
 
@@ -2555,6 +2557,42 @@ static uint64_t market_fixture(int point, float lamp_x, float range,
 
 	check(off == (refusal == 2 ? WL_D3D8_ZGX_STATE : WL_D3D8_ZGX_CPULIT),
 	      "market off: ordinary derivation refuses");
+	if (point && !refusal && !mutation && range == 5.0f) {
+		WlD3d8ZgxMat full = { 0 }, lamps;
+
+		/* Isolate the distance test from the brightness limit. */
+		WlD3d8Light dim = light;
+
+		dim.attenuation2 = 8.0f;
+		wl_d3d8_set_light(dev, 0, &dim);
+		wl_d3d8_set_pointvtx(1);
+		check(!wl_d3d8_zgx_make(dev, &e, &full, false) &&
+			      !full.market_why && full.lighting.point == 1 &&
+			      full.lighting.attenuation[0][0] == 0.0f,
+		      "A lamp between vertices keeps its exact falloff");
+		memset(&lamps, 0xa5, sizeof(lamps));
+		check(!wl_d3d8_zgx_lmake(dev, &e, g_ident, &lamps) &&
+			      !lamps.market_why &&
+			      !memcmp(&lamps.lighting, &full.lighting,
+				      sizeof(full.lighting)),
+		      "Making the lights alone gives the same falloff");
+		unsigned int reason = 0;
+		int begin = wl_d3d8_external_begin(dev, &e, &reason);
+
+		check(begin, "The display list can use the same light");
+		if (begin)
+			wl_d3d8_external_end(dev);
+		dim.position[0] = 0.0f;
+		dim.position[1] = 1.0f;
+		dim.position[2] = z[1];
+		wl_d3d8_set_light(dev, 0, &dim);
+		check(wl_d3d8_zgx_make(dev, &e, &full, false) ==
+			      WL_D3D8_ZGX_CPULIT,
+		      "A lamp on a vertex still needs the fallback");
+		wl_d3d8_set_pointvtx(0);
+		wl_d3d8_set_light(dev, 0, &light);
+		dev->lit_half_last = true;
+	}
 	const unsigned int on = wl_d3d8_zgx_make(dev, &e, &m, true);
 	const bool refused = refusal == 1 || refusal == 2 || refusal == 4 ||
 			     (point && range < 2.0f);
@@ -3096,6 +3134,28 @@ static void test_zgx(void)
 		      gxn_cache_count(g_zgt.rc) == 0,
 	      "zgx room: the cache given back (its chunks freed, its slots alone)");
 	g_room_kb = gxroom_floor_kb() + ZGX_ROOM_KB - 1;
+	{
+		/* filled first, a cache refuses nothing under the floor */
+		struct GxnCache *c =
+			gxn_cache_new_lazy((uint32_t)sizeof(struct ZgtKey),
+					   (uint32_t)sizeof(struct GxnRecipe),
+					   256, 16, zgx_room_ok);
+		uint32_t got = 0, ch = 0;
+		uint64_t ref = 0;
+
+		check(c && gxn_cache_fill(c), "zgx reserve: every chunk made");
+		for (uint32_t k = 0; k < 500; ++k) {
+			struct ZgtKey key = { { k, 1, 2, 3 } };
+			int emptied = 0;
+
+			got += !gxn_cache_need(c) &&
+			       gxn_cache_add(c, &key, &emptied) != NULL;
+		}
+		gxn_cache_bytes(c, &ch, &ref);
+		check(got == 500 && ch == 12 && !ref,
+		      "zgx reserve: 500 recipes under the floor, none refused, 12 chunks");
+		gxn_cache_trim(c);
+	}
 	check(!gxroom_low() && zgx_room_low(),
 	      "zgx room: the band (gxroom's floor over, zonegx's under)");
 	rn = rr = 0;
@@ -5442,6 +5502,8 @@ static void test_cost(void)
 	}
 }
 
+#include "wii_zgx_own_test.h"
+
 int main(int argc, char **argv)
 {
 	rt_guest_base = (unsigned char *)calloc(1, MEM);
@@ -5469,9 +5531,16 @@ int main(int argc, char **argv)
 		       (unsigned long long)r.z4.runs, r.old_path);
 		return 0;
 	}
+	if (argc == 2 && !strcmp(argv[1], "own")) {
+		test_own();
+		printf("gxzone4-test (own): %d checks, %d failed\n", g_checks,
+		       g_fails);
+		return g_fails != 0;
+	}
 	if (argc == 2 && !strcmp(argv[1], "zgx")) {
 		test_zgx();
 		test_market_lights();
+		test_own();
 		printf("gxzone4-test (zgx): %d checks, %d failed\n", g_checks,
 		       g_fails);
 		return g_fails != 0;

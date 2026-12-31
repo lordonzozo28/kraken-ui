@@ -3,6 +3,8 @@
 
 #include <string.h>
 
+#include "undo.h"
+
 #define LIFE_MAX 64
 
 struct life_entry {
@@ -13,6 +15,11 @@ struct life_entry {
 
 static struct life_entry g_life[LIFE_PHASES][LIFE_MAX];
 static int g_life_n[LIFE_PHASES];
+
+static void undo(void *phase, void *fn)
+{
+	life_remove((enum life_phase)(intptr_t)phase, (life_fn)fn);
+}
 
 int life_add(enum life_phase phase, int order, const char *name, life_fn fn)
 {
@@ -30,6 +37,7 @@ int life_add(enum life_phase phase, int order, const char *name, life_fn fn)
 	e[i].name = name;
 	e[i].fn = fn;
 	g_life_n[phase] = n + 1;
+	undo_add(undo, (void *)(intptr_t)phase, (void *)fn);
 	return 0;
 }
 

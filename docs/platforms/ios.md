@@ -103,7 +103,11 @@ The log goes to `Documents/host64.log`, or to the terminal with `run`.
 
 - **Touch controls:** a gamepad over the game, from the sign-in screen on. The left stick starts
   where your thumb lands, a drag elsewhere turns the camera, and a quick tap is a click. The lock
-  beside the gamepad button lets you move the controls. The Pad button opens Config > Gamepad.
+  beside the gamepad button lets you move the controls.
+- **Pad and Touch:** the button at the foot of the left bar switches between the controller with the
+  game's own menus and the touch menus.
+- **Controller setup:** tap the lock, then Setup. Turn single buttons on or off, and make up to six
+  shortcuts that press two or three buttons from one key.
 - **A controller** hides the touch controls and takes over. Touch the screen to bring them back.
 - **The keyboard** shows on the sign-in fields and while you type in chat, with the view kept
   above it.

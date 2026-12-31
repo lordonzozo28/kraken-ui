@@ -442,8 +442,9 @@ static void wrap_chat_add(Guest *g)
 /*
  * The chat manager, found by `mov ecx,[input]; push ..; push ebx; push ebx; mov
  * edx,[ecx]; ...` (+2). In the 2025-12-26 build the input line's object is at
- * +0x7E30 in it. The object holds the text at +0x6C4 and the length at +0x888.
- * The line's state is at +0xF108 (1 while closed).
+ * +0x7E30 in it. The object holds the text at +0x6C4, the length at +0x888 and
+ * the cursor at +0xA58. The line draws from a copy at +0x88C, with its length
+ * at +0xA50. The line's state is at +0xF108 (1 while closed).
  */
 static uint32_t chat_manager(void)
 {
@@ -483,6 +484,21 @@ int xi_chat_input(char *out, size_t n)
 	return (int)len;
 }
 
+size_t xi_chat_unconfirmed(char *out, size_t n)
+{
+	uint32_t m = xi_chat_typing() ? chat_manager() : 0;
+	uint32_t len = m ? rd32(m + 0x7E30 + 0xE40) : 0;
+
+	if (!n)
+		return 0;
+	if (len >= n || len > 0x100)
+		len = 0;
+	if (len)
+		memcpy(out, GUEST_PTR(m + 0x7E30 + 0xC7C), len);
+	out[len] = 0;
+	return len;
+}
+
 /* The chat line's state is 3 while it is closed, 4 or 5 while typing in it. */
 int xi_chat_input_open(void)
 {
@@ -515,6 +531,11 @@ void xi_chat_set_input(const char *text)
 	memcpy(GUEST_PTR(m + CHAT_INPUT + CHAT_TEXT), text, n);
 	wr8(m + CHAT_INPUT + CHAT_TEXT + (uint32_t)n, 0);
 	wr32(m + CHAT_INPUT + CHAT_LEN, (uint32_t)n);
+	wr32(m + CHAT_INPUT + CHAT_LEN + 0x1D0, (uint32_t)n);
+	/* the copy the line draws from */
+	memcpy(GUEST_PTR(m + CHAT_INPUT + CHAT_LEN + 4), text, n);
+	wr8(m + CHAT_INPUT + CHAT_LEN + 4 + (uint32_t)n, 0);
+	wr32(m + CHAT_INPUT + CHAT_LEN + 0x1C8, (uint32_t)n);
 }
 
 /* --- setup and frame ------------------------------------------------------ */

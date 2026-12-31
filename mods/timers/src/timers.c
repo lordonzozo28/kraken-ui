@@ -22,6 +22,10 @@
 #define NAME_LEN 64
 #define SPELLS 1024
 #define ABILITY_SLOTS 31
+/* where the list goes, as parts of the screen */
+#define LEFT 0.78f
+#define TOP 0.30f
+#define LAST 0.95f
 #define TICKS 60.0f /* the game's recast timers count 1/60 s */
 
 enum kind { CUSTOM, ABILITY, SPELL };
@@ -205,8 +209,8 @@ static uint32_t bar_colour(enum kind k)
 static void draw(uint32_t w, uint32_t h)
 {
 	float s = xi_ui_scale(), size = 14 * s, row = 20 * s, width = 220 * s;
-	float x = (float)w * config_get_float("timers", "x", 0.78f);
-	float y = (float)h * config_get_float("timers", "y", 0.30f);
+	float x = (float)w * config_get_float("timers", "x", LEFT);
+	float y = (float)h * config_get_float("timers", "y", TOP);
 
 	for (int i = 0; i < g_nshown; ++i, y += row + 2 * s) {
 		const struct timer *t = &g_shown[i];
@@ -229,8 +233,29 @@ static void draw(uint32_t w, uint32_t h)
 	}
 }
 
+static const struct config_row ROWS[] = {
+	{ .label = "Left",
+	  .section = "timers",
+	  .key = "x",
+	  .lo = 0,
+	  .hi = LAST,
+	  .dflt = LEFT,
+	  .help = "The list's left edge across the screen.",
+	  .changed = NULL },
+	{ .label = "Top",
+	  .section = "timers",
+	  .key = "y",
+	  .lo = 0,
+	  .hi = LAST,
+	  .dflt = TOP,
+	  .help = "The list's top edge down the screen.",
+	  .changed = NULL },
+};
+
 int mod_timers(void)
 {
+	config_row_add(&ROWS[0]);
+	config_row_add(&ROWS[1]);
 	life_add(LIFE_FRAME, LIFE_ORDER_NORMAL, "timers", step);
 	draw_add("timers", DRAW_OVER, draw);
 	return xi_cmd_add("timers", command);

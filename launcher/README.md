@@ -4,6 +4,12 @@ The desktop and phone launcher for [xi-on-anything](https://github.com/ff-on-any
 It installs the game and `host64`, keeps accounts for LandSandBoat servers, signs in, and starts
 `host64` with what the sign-in produced.
 
+## Language
+
+Choose English, Japanese or Simplified Chinese on the welcome screen or
+in Settings. Simplified Chinese translates the launcher on desktop and
+mobile. The game uses its default language (English) with this option.
+
 ## Account providers
 
 The launcher has no other account system built in. Another kind of account comes from an external
@@ -22,9 +28,11 @@ Without `XI_PROVIDER` the launcher builds with LandSandBoat accounts only.
 src-tauri/    the Tauri app (Rust): config.rs, game.rs (runs host64), provider.rs (the provider
               interface), gamever.rs (the game's build table)
               gamefiles/: installs FINAL FANTASY XI from Square Enix's installer
-              (FFXIFullSetup_US.part1-5, a copy or downloaded): its own RAR5, cabinet and MSI readers
+              (FFXI_US.p01-05, downloaded or a copy, or the older FFXIFullSetup_US.part1-5): its own
+              LZMS, LZX, RAR5, cabinet and MSI readers
 provider/     xi_provider.h, the provider's C header
-ui/           the launcher's window (HTML/JS/CSS); provider.js mounts the provider's window code
+ui/           the launcher's window (HTML/JS/CSS); provider.js mounts the provider's window code;
+              i18n.js translates the page, with a catalog per language in lang/
 resources/    ffxi.reg, the base registry handed to host64 (a copy of xi-on-anything's)
 docs/         provider.md, the provider contract
 ```

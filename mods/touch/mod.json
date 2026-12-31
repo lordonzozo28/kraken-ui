@@ -1,0 +1,8 @@
+{
+  "name": "touch",
+  "title": "Touch UI",
+  "description": "Touch controls and menus in place of the game's own.",
+  "version": "1.0",
+  "platforms": ["windows", "xbox", "macos", "ios", "linux", "android"],
+  "default": "off"
+}

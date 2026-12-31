@@ -43,6 +43,7 @@
 #include "../../runtime/portable/padface.h"
 #include "../svc/game.h"
 #include "../svc/xi.h"
+#include "../svc/ipc.h"
 #include "../svc/res.h"
 #include "mods/mods.h" /* XI_MOD_<NAME>_OFF, for the mods' shims */
 #include "plat.h"
@@ -2276,10 +2277,51 @@ static int a_send(lua_State *L)
 	return 0;
 }
 
+/*
+ * ipc(message): passes a string to the same addon in the player's other
+ * games, as their "ipc" event (svc/ipc.h). On the wire the addon comes
+ * first, as "windower/send", then a zero byte, then the message.
+ */
+static int a_ipc(lua_State *L)
+{
+	const Addon *a = addon_of(L);
+	size_t n;
+	const char *s;
+
+	luaL_checkstring(L, 1);
+	lua_pushfstring(L, "%s/%s", xi_kind_name[a->kind], a->name);
+	lua_pushlstring(L, "", 1);
+	lua_pushvalue(L, 1);
+	lua_concat(L, 3);
+	s = lua_tolstring(L, -1, &n);
+	lua_pushinteger(L, ipc_send("addon", s, n));
+	return 1;
+}
+
+static void ipc_message(uint64_t from, const void *data, size_t size)
+{
+	const char *to = data, *end = memchr(data, 0, size);
+	struct xi_event e = { .name = "ipc" };
+
+	(void)from;
+	if (!end)
+		return;
+	e.chunk = data;
+	e.chunk_size = (size_t)(end - to);
+	e.data = (const uint8_t *)end + 1;
+	e.size = size - e.chunk_size - 1;
+	xi_raise(&e);
+}
+
+void xi_lua_ipc_init(void)
+{
+	ipc_on("addon", ipc_message);
+}
+
 static const luaL_Reg ADDONS[] = {
 	{ "load", a_load }, { "unload", a_unload }, { "reload", a_reload },
 	{ "list", a_list }, { "loaded", a_loaded }, { "send", a_send },
-	{ NULL, NULL }
+	{ "ipc", a_ipc },   { NULL, NULL }
 };
 
 /* --- xi.fs ---------------------------------------------------------------- */

@@ -945,6 +945,73 @@ static void test_scene_fog(void)
 		gfx_fx_set("fog_max", 0.5f);
 }
 
+#ifdef __APPLE__
+/*
+ * Red fog and green shafts meet a blue wall at the fog limit.
+ * The far and near posts at columns 75 and 85 fall between samples
+ * at both resolutions.
+ */
+static void test_fog_skyline(void)
+{
+	GfxShadowFrame sh = { .size = 64,
+			      .ncascades = 1,
+			      .dir = { 0, -1, 0, 1 },
+			      .strength = 1,
+			      .c = { { .radius = 100, .valid = 1 } } };
+	GfxScene sc = { .fog = { 0, 30, 1 },
+			.fogcolor = { 1, 0, 0 },
+			.sun_color = { 0, 1, 0 },
+			.sun_dir = { 0, -1, 0, 1 } };
+	float wall[4][3] = {
+		{ -64, 64, 64 }, { 0, 64, 64 }, { -64, -64, 64 }, { 0, -64, 64 }
+	};
+	float post[4][3] = {
+		{ 11, 64, 64 }, { 12, 64, 64 }, { 11, -64, 64 }, { 12, -64, 64 }
+	};
+	float near_post[4][3] = { { 5.25f, 16, 16 },
+				  { 5.5f, 16, 16 },
+				  { 5.25f, -16, 16 },
+				  { 5.5f, -16, 16 } };
+
+	if (gfx_window_flags() & SDL_WINDOW_VULKAN)
+		return;
+	fx_only(NULL, 0);
+	gfx_fx_set("aa", 0);
+	gfx_fx_set("fog_modern", 1);
+	gfx_fx_set("post_shafts", 1);
+	identity(sc.view);
+	memcpy(sc.vp, SVP, sizeof(SVP));
+	for (int q = 1; q <= 2; ++q) {
+		const uint32_t *row = &g_spx[64 * SS];
+
+		gfx_fx_set("shafts_q", q);
+		scene_begin(1, 0xFF000000u);
+		memcpy(sc.proj, g_sproj, sizeof(g_sproj));
+		gfx_shadow_begin(&sh);
+		scene_quad(wall, 0xFF0000FFu);
+		scene_quad(post, 0xFF0000FFu);
+		scene_quad(near_post, 0xFF0000FFu);
+		gfx_scene_done(g_srt, &sc);
+		gfx_tex_read(g_srt, 0, 0, g_spx, SS * 4);
+		CHECK(spx(64, 64, 16) < 5 && spx(64, 64, 8) > 5,
+		      "fog %d sky %#x (want only green shafts)", q, row[64]);
+		CHECK(spx(63, 64, 16) > 130 && spx(63, 64, 0) < 30,
+		      "fog %d missed the wall edge %#x", q, row[63]);
+		CHECK(near(row[75], row[63], 10),
+		      "fog %d post %#x differs from wall %#x", q, row[75],
+		      row[63]);
+		/* The near post still shows some blue through the fog. */
+		CHECK(spx(85, 64, 0) > 30 && spx(85, 64, 0) < 60,
+		      "fog %d near post %#x", q, row[85]);
+		gfx_present(NULL);
+	}
+	gfx_shadow_begin(NULL);
+	gfx_fx_set("post_shafts", 0);
+	gfx_fx_set("fog_modern", 0);
+	gfx_fx_set("aa", 1);
+}
+#endif
+
 /* Bloom: a bright square glows onto the dark wall around it. */
 static void test_scene_bloom(void)
 {
@@ -1322,7 +1389,7 @@ static void test_scene_sun_cache_tex(void)
 		{ -1, 0, 0 }, { 1, 0, 0 }, { -1, -3, 0 }, { 1, -3, 0 }
 	};
 	GfxBuf *b[3];
-	uint32_t opaque = 0xFFFFFFFFu;
+	const uint32_t texels[] = { 0xFFFFFFFFu, 0x00FFFFFFu };
 	gfx_fx_set("sun_casters", 0.0f); /* the zone casts too */
 	gfx_fx_set("temporal", 0.0f);
 	for (int k = 0; k < 3;
@@ -1333,8 +1400,8 @@ static void test_scene_sun_cache_tex(void)
 			sizeof card); /* a card of its own (its own entry in the cache) */
 		gfx_buf_upload(b[k], card, sizeof card);
 		GfxTex *t =
-			gfx_tex_create(GFX_TEX_2D, 21, 1, 1, 1, GFX_USE_SAMPLE);
-		gfx_tex_upload(t, 0, 0, &opaque, 4);
+			gfx_tex_create(GFX_TEX_2D, 21, 2, 1, 1, GFX_USE_SAMPLE);
+		gfx_tex_upload(t, 0, 0, texels, sizeof(texels));
 		for (int frame = 0; frame < 6;
 		     ++frame) /* past the frames a destroyed texture's views are kept for */
 		{
@@ -1349,10 +1416,16 @@ static void test_scene_sun_cache_tex(void)
 			uint32_t sh = spx(
 				64, 112,
 				0); /* the card's shadow: the floor 4 ahead */
-			if (frame == 1 && !mid)
+			if (frame == 1 && !mid) {
+				uint32_t edge = spx(76, 112, 0);
+
 				CHECK(sh <= 160,
-				      "sun cache: floor in the shadow of a textured card out of view %u (want shaded, from the cache)",
+				      "floor under opaque texel %u (want shade)",
 				      sh);
+				CHECK(alpha_test ? edge >= 245 : edge <= 160,
+				      "floor under clear texel %u (want %s)",
+				      edge, alpha_test ? "lit" : "shaded");
+			}
 			if (frame > 1 && !alpha_test)
 				CHECK(sh <= 160,
 				      "sun cache (frame %d): floor in the shadow of a card with no alpha test whose texture went %u (want shaded)",
@@ -1462,6 +1535,72 @@ static void test_scene_sun_sharp(void)
 	CHECK(side >= 235, "sharp shadows: 4 pixels beside it %u (want lit)",
 	      side);
 	gfx_fx_set("temporal", 0.85f);
+}
+
+/*
+ * The gap at column 75 and the nearer post at 85 are each one pixel
+ * wide. Both fall between fog rays at either quality. The gap should
+ * show just the green shafts. The blue post should take some red fog.
+ */
+static void test_scene_fog_volume(void)
+{
+	GfxShadowFrame sh = { .size = 64,
+			      .ncascades = 1,
+			      .dir = { 0, -1, 0, 1 },
+			      .strength = 1,
+			      .c = { { .radius = 100, .valid = 1 } } };
+	GfxScene sc = { .fog = { 0, 30, 1 },
+			.fogcolor = { 1, 0, 0 },
+			.sun_color = { 0, 1, 0 },
+			.sun_dir = { 0, -1, 0, 1 } };
+	float wall[4][3] = { { -64, 64, 64 },
+			     { 11, 64, 64 },
+			     { -64, -64, 64 },
+			     { 11, -64, 64 } };
+	float pier[4][3] = {
+		{ 12, 64, 64 }, { 18, 64, 64 }, { 12, -64, 64 }, { 18, -64, 64 }
+	};
+	float post[4][3] = { { 5.25f, 16, 16 },
+			     { 5.5f, 16, 16 },
+			     { 5.25f, -16, 16 },
+			     { 5.5f, -16, 16 } };
+	float aa = gfx_fx_get("aa");
+
+	fx_only(NULL, 0);
+	gfx_fx_set("aa", 0);
+	gfx_fx_set("fog_modern", 1);
+	gfx_fx_set("post_shafts", 1);
+	identity(sc.view);
+	memcpy(sc.vp, SVP, sizeof(SVP));
+	for (int q = 1; q <= 2; ++q) {
+		gfx_fx_set("shafts_q", q);
+		/* Switch from shafts alone, then use one frame of history. */
+		for (int frame = 0; frame < 3; ++frame) {
+			gfx_fx_set("fog_volume", frame != 0);
+			scene_begin(1, 0xFF000000u);
+			memcpy(sc.proj, g_sproj, sizeof(g_sproj));
+			gfx_shadow_begin(&sh);
+			scene_quad(wall, 0xFF0000FFu);
+			scene_quad(pier, 0xFF0000FFu);
+			scene_quad(post, 0xFF0000FFu);
+			gfx_scene_done(g_srt, &sc);
+			gfx_tex_read(g_srt, 0, 0, g_spx, SS * 4);
+			CHECK(spx(75, 64, 16) < 5 && spx(75, 64, 8) > 5,
+			      "fog %d frame %d leaked into the gap %#x", q,
+			      frame, g_spx[64 * SS + 75]);
+			CHECK(spx(81, 64, 0) < 30 && spx(81, 64, 16) > 130,
+			      "fog %d frame %d missed the pier %#x", q, frame,
+			      g_spx[64 * SS + 81]);
+			CHECK(spx(85, 64, 0) > 30 && spx(85, 64, 0) < 60,
+			      "fog %d frame %d missed the post %#x", q, frame,
+			      g_spx[64 * SS + 85]);
+			gfx_present(NULL);
+		}
+	}
+	gfx_shadow_begin(NULL);
+	gfx_fx_set("post_shafts", 0);
+	gfx_fx_set("fog_modern", 0);
+	gfx_fx_set("aa", aa);
 }
 
 /*
@@ -1607,8 +1746,20 @@ static void test_scene_rt_alpha(void)
 	}; /* (the first two words skipped: ibuf_off 4) */
 	GfxBuf *vb = gfx_buf_create(sizeof cv);
 	GfxBuf *ib = gfx_buf_create(sizeof idx);
+	/*
+	 * Earlier tests leave copies of their cards in the sun's cache, some
+	 * in front of this camera. A camera far away empties it. The card's
+	 * buffers are filled in an earlier frame than its draws, as a zone's
+	 * are: one filled as it is drawn counts as a moving object's.
+	 */
+	const float behind[3] = { 0, 0.5f, -1 };
+
+	fx_only("sun", 1.0f);
+	scene_begin(0, 0xFF000000u);
+	scene_end_at(behind, 0, 1000.0f, 1.0f, 0.1f);
 	gfx_buf_upload(vb, cv, sizeof cv);
 	gfx_buf_upload(ib, idx, sizeof idx);
+	gfx_present(NULL);
 	uint32_t texel[2] = { 0x00FFFFFFu, 0xFFFFFFFFu };
 	GfxTex *t = gfx_tex_create(GFX_TEX_2D, 21, 2, 1, 1, GFX_USE_SAMPLE);
 	gfx_tex_upload(t, 0, 0, texel, 8);
@@ -1932,6 +2083,9 @@ static void test_scene_effects(void)
 	test_scene_fog();
 	test_scene_bloom();
 	test_scene_rays();
+	/* The effects keep a zone's light for a few frames. */
+	for (int i = 0; i < 4; ++i)
+		gfx_present(NULL);
 	test_scene_shadow();
 	test_scene_no_acne();
 	test_scene_sun_map();
@@ -1942,10 +2096,15 @@ static void test_scene_effects(void)
 	test_scene_temporal();
 	test_scene_sun_hard();
 	test_scene_sun_sharp();
+	if (gfx_window_flags() & SDL_WINDOW_VULKAN)
+		test_scene_fog_volume();
 	test_scene_water();
 	test_scene_gi();
 	test_scene_rt();
 	test_scene_rt_alpha();
+#ifdef __APPLE__
+	test_fog_skyline();
+#endif
 	CHECK(gfx_failures() == 0, "scene effects: %u failures",
 	      gfx_failures());
 	gfx_set_targets(g_rt, 0, 0, g_ds);

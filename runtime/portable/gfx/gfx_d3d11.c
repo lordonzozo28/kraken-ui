@@ -39,6 +39,7 @@
 
 #include "../cachedir.h"
 #include "../gfx.h"
+#include "../recfile.h"
 #include "gfx_fx.h"
 #include "gfx_hlsl.h"
 #include "gfx_key.h"
@@ -1307,24 +1308,13 @@ static struct shaders *build_shaders(const struct lib_key *k,
  */
 static void record_job(const struct job *j)
 {
+	const struct pipe_rec r = { &j->k, sizeof(j->k), j->vs,
+				    j->ps, j->nvs,	 j->nps };
+
 	if (!g_lib_cache[0])
 		return;
-	uint32_t hdr[2] = { LIB_MAGIC, (uint32_t)sizeof(struct lib_key) };
-
 	EnterCriticalSection(&g_lib_file_lock);
-	FILE *f = fopen(g_lib_cache, "ab");
-
-	if (f) {
-		fwrite(hdr, 4, 2, f);
-		fwrite(&j->k, sizeof(j->k), 1, f);
-		fwrite(&j->nvs, 4, 1, f);
-		if (j->nvs)
-			fwrite(j->vs, 4, j->nvs, f);
-		fwrite(&j->nps, 4, 1, f);
-		if (j->nps)
-			fwrite(j->ps, 4, j->nps, f);
-		fclose(f);
-	}
+	pipe_rec_append(g_lib_cache, LIB_MAGIC, &r);
 	LeaveCriticalSection(&g_lib_file_lock);
 }
 
@@ -1375,38 +1365,27 @@ static void queue_job(const struct lib_key *k, const uint32_t *vs, uint32_t nvs,
 static void prewarm_shaders(void)
 {
 	char path[900];
+	struct pipe_rec r;
+	size_t size, at = 0;
+	uint32_t n = 0;
 
 	if (!cache_dir(path, sizeof(path)))
 		return;
 	snprintf(g_lib_cache, sizeof(g_lib_cache), "%s\\pipelines.d3d11.v1",
 		 path);
-	FILE *f = fopen(g_lib_cache, "rb");
+	uint8_t *recs = recfile_load(g_lib_cache, pipe_rec_size, &size);
 
-	if (!f)
-		return;
-	uint32_t n = 0, hdr[2];
-
-	while (fread(hdr, 4, 2, f) == 2 && hdr[0] == LIB_MAGIC &&
-	       hdr[1] == sizeof(struct lib_key)) {
+	while (pipe_rec_next(recs, size, &at, LIB_MAGIC, sizeof(struct lib_key),
+			     &r)) {
 		struct lib_key k;
-		uint32_t nvs = 0, nps = 0, *vs = NULL, *ps = NULL;
-		int ok = fread(&k, sizeof(k), 1, f) == 1 &&
-			 fread(&nvs, 4, 1, f) == 1 && nvs <= 65536;
-		if (ok && nvs)
-			vs = (uint32_t *)malloc(4u * nvs),
-			ok = fread(vs, 4, nvs, f) == nvs;
-		ok = ok && fread(&nps, 4, 1, f) == 1 && nps <= 65536;
-		if (ok && nps)
-			ps = (uint32_t *)malloc(4u * nps),
-			ok = fread(ps, 4, nps, f) == nps;
-		if (ok)
-			queue_job(&k, vs, nvs, ps, nps, 0), n++;
-		free(vs);
-		free(ps);
-		if (!ok)
-			break;
+
+		memcpy(&k, r.key, sizeof(k));
+		queue_job(&k, r.vs, r.nvs, r.ps, r.nps, 0);
+		n++;
 	}
-	fclose(f);
+	free(recs);
+	if (!n)
+		return;
 	fprintf(stderr,
 		"[recomp] gfx: building %u shader pairs from %s in the background\n",
 		n, g_lib_cache);

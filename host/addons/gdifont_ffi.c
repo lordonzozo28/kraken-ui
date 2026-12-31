@@ -38,10 +38,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cjk.h"
 #include "d3d_ffi.h"
 #include "host.h"
 #include "plat.h"
 
+/* A font with a table stb_truetype does not know must not stop the game. */
+#define STBTT_assert(x) ((void)sizeof(x))
 #define STBTT_STATIC
 #define STB_TRUETYPE_IMPLEMENTATION
 #if defined(__clang__)
@@ -184,16 +187,83 @@ static Face *folder_face(const char *key, const char *family, int bold,
 	return NULL;
 }
 
+int xi_font_has(const uint8_t *data, int index, uint32_t c, float *em_factor)
+{
+	stbtt_fontinfo info;
+	int off = stbtt_GetFontOffsetForIndex(data, index);
+	int asc, desc, gap;
+
+	if (off < 0 || !stbtt_InitFont(&info, data, off) ||
+	    !stbtt_FindGlyphIndex(&info, (int)c))
+		return 0;
+	stbtt_GetFontVMetrics(&info, &asc, &desc, &gap);
+	*em_factor = 1.0f;
+	if (asc > desc)
+		*em_factor = (float)(asc - desc) *
+			     stbtt_ScaleForMappingEmToPixels(&info, 1.0f);
+	return 1;
+}
+
+int xi_font_face(const uint8_t *data, const char *name)
+{
+	const int postscript_name = 6;
+	int want = (int)strlen(name);
+
+	for (int i = 0; i < stbtt_GetNumberOfFonts(data); ++i) {
+		stbtt_fontinfo info;
+		const char *s;
+		int n = 0, k = 0;
+
+		if (!stbtt_InitFont(&info, data,
+				    stbtt_GetFontOffsetForIndex(data, i)))
+			continue;
+		s = stbtt_GetFontNameString(&info, &n,
+					    STBTT_PLATFORM_ID_MICROSOFT,
+					    STBTT_MS_EID_UNICODE_BMP,
+					    STBTT_MS_LANG_ENGLISH,
+					    postscript_name);
+		if (!s || n != want * 2)
+			continue;
+		while (k < want && !s[k * 2] && s[k * 2 + 1] == name[k])
+			++k;
+		if (k == want)
+			return i;
+	}
+	return -1;
+}
+
+static Face *cjk_face(int c)
+{
+	static Face faces[16];
+	static int nfaces;
+	const uint8_t *data;
+	int index;
+
+	for (int i = 0; i < 16 && xi_cjk_font(i, &data, &index); ++i) {
+		Face *f = &faces[i];
+
+		if (i == nfaces) {
+			int off = stbtt_GetFontOffsetForIndex(data, index);
+
+			f->ok = off >= 0 && stbtt_InitFont(&f->info, data, off);
+			++nfaces;
+		}
+		if (f->ok && stbtt_FindGlyphIndex(&f->info, c))
+			return f;
+	}
+	return NULL;
+}
+
 /*
  * A folder font with a glyph for c, when the asked-for font lacks it
- * (fancychat's game icons).
+ * (fancychat's game icons), else the system's CJK font.
  */
 static Face *fallback_face(int c)
 {
 	for (int i = 0; i < g_nfolder_faces; ++i)
 		if (stbtt_FindGlyphIndex(&g_folder_faces[i]->info, c))
 			return g_folder_faces[i];
-	return NULL;
+	return xi_cjk_char((uint32_t)c) ? cjk_face(c) : NULL;
 }
 
 static int contains_ci(const char *s, const char *w)

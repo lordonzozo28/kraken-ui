@@ -1,6 +1,9 @@
 {
   "name": "timers",
   "title": "Timers",
+  "description": "Your ability and spell recasts, and timers you or addons make.",
   "version": "1.0",
-  "platforms": ["*"]
+  "platforms": [
+    "windows", "xbox", "macos", "ios", "linux", "android", "web", "switch"
+  ]
 }

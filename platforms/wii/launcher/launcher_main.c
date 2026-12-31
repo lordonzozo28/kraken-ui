@@ -42,6 +42,7 @@
 #include <gccore.h>
 #include <network.h>
 #include <ogc/lwp_watchdog.h>
+#include <ogc/usbstorage.h>
 #include <wiiuse/wpad.h>
 
 #include "launcher_app.h"
@@ -49,13 +50,10 @@
 #include "net_stream.h"
 #include "update/xiupdate.h"
 
-/* loader/go.S */
-extern const uint8_t xi_go[], xi_go_end[];
-
 /* Set from callbacks on other threads. */
 static int g_power, g_quit;
 
-#define ARGS_MAX 64
+#define ARGS_MAX 128
 static int g_argc;
 static char *g_argv[ARGS_MAX];
 static FILE *g_log;
@@ -96,6 +94,8 @@ void xl_logf(const char *fmt, ...)
 	if (g_log) {
 		fprintf(g_log, "%s\n", line);
 		fflush(g_log);
+		/* libfat keeps it in its cache, lost if the Wii is reset. */
+		fsync(fileno(g_log));
 	}
 	if (g_console)
 		printf("%s\n", line);
@@ -113,6 +113,15 @@ int xl_net_up(void)
 			r);
 	}
 	return r;
+}
+
+int xl_usb_mount(void)
+{
+	int ok = fatMountSimple("usb", &__io_usbstorage);
+
+	if (ok)
+		xl_logf("[launcher] usb: mounted");
+	return ok;
 }
 
 static int power_asked(void)
@@ -174,6 +183,10 @@ static int env_arg(const char *a)
 	return 1;
 }
 
+/*
+ * libogc's reset leaves /dev/usb/ven open. IOS then may not list the USB
+ * drive for the game, which opens it again.
+ */
 static void card_off(void)
 {
 	if (g_log) {
@@ -182,6 +195,8 @@ static void card_off(void)
 	}
 	fatUnmount("sd");
 	fatUnmount("usb");
+	__io_usbstorage.shutdown();
+	USB_Deinitialize();
 }
 
 static void __attribute__((noreturn)) leave(int code)
@@ -372,28 +387,55 @@ static const char *start_game(int argc, const char *const *args)
 	return "the jump came back";
 }
 
+static void add_arg(char *a)
+{
+	if (g_argc >= ARGS_MAX)
+		return;
+	g_argv[g_argc++] = a;
+	if (env_arg(a)) {
+		char name[128];
+		size_t len = (size_t)(strchr(a, '=') - a);
+
+		if (len < sizeof(name)) {
+			memcpy(name, a, len);
+			name[len] = 0;
+			setenv(name, a + len + 1, 1);
+		}
+	}
+}
+
 static void read_args(int argc, char **argv)
 {
 	/*
 	 * From the card, argv[0] is the program's path. Sent with wiiload, it
 	 * is the first argument.
 	 */
-	for (int i = 0; i < argc && g_argc < ARGS_MAX; ++i) {
-		if (!argv[i] || !argv[i][0] ||
-		    (i == 0 && argv[i][0] != '-' && !strchr(argv[i], '=')))
-			continue;
-		g_argv[g_argc++] = argv[i];
-		if (env_arg(argv[i])) {
-			char name[128];
-			size_t len = (size_t)(strchr(argv[i], '=') - argv[i]);
+	for (int i = 0; i < argc; ++i)
+		if (argv[i] && argv[i][0] &&
+		    (i > 0 || argv[i][0] == '-' || strchr(argv[i], '=')))
+			add_arg(argv[i]);
+}
 
-			if (len < sizeof(name)) {
-				memcpy(name, argv[i], len);
-				name[len] = 0;
-				setenv(name, argv[i] + len + 1, 1);
-			}
-		}
+/*
+ * launcher.args: one argument a line, read only when there are none.
+ * Dolphin starts a DOL with no arguments.
+ */
+static void read_args_file(void)
+{
+	FILE *f = fopen(XL_DIR "/launcher.args", "r");
+	char line[256];
+
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		size_t n = strlen(line);
+
+		while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+			line[--n] = 0;
+		if (n)
+			add_arg(strdup(line));
 	}
+	fclose(f);
 }
 
 int main(int argc, char **argv)
@@ -414,6 +456,8 @@ int main(int argc, char **argv)
 	int card = fatInitDefault();
 
 	read_args(argc, argv);
+	if (card && !g_argc)
+		read_args_file();
 	if (card) {
 		mkdir("sd:/apps", 0777);
 		mkdir(XL_DIR, 0777);
@@ -447,6 +491,9 @@ int main(int argc, char **argv)
 	static struct XiLauncher l;
 
 	xi_l_init(&l, &s, usb != NULL, 1);
+	l.usb_missing = xi_l_usb_missing(g_argc, g_argv);
+	if (l.usb_missing)
+		xl_logf("[launcher] the game found no USB drive");
 
 	const char *upd = getenv("FFXI_WII_UPDATE");
 

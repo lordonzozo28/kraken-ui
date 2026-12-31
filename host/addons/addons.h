@@ -27,6 +27,11 @@ typedef struct AddonsSetup {
  * first frame.
  */
 void addons_init(const AddonsSetup *s);
+/*
+ * The list of addons that load, in place of <data dir>/addons.cfg. A launcher
+ * gives each account's game its own. Call before the first frame.
+ */
+void addons_set_cfg(const char *path);
 /* Every frame, from the D3D8 Present hook (game thread, guest lock held). */
 void addons_frame(void);
 /* While the game is paused, run only the control port's tasks. */

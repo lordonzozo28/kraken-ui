@@ -3,14 +3,15 @@
 //! cabinets with each file sent to its folder. Nothing in them is run; their registry values are
 //! the launcher's own (resources/ffxi.reg).
 //!
-//! Folders are under INSTALLDIR, the "PlayOnline" folder in Program Files on Windows: the game goes
-//! to INSTALLDIR/SquareEnix/FINAL FANTASY XI and the Viewer beside it. Files outside INSTALLDIR
+//! Folders are under the install root, the "PlayOnline" folder in Program Files on Windows: the game
+//! goes to SquareEnix/FINAL FANTASY XI in it and the Viewer beside that. Files outside the root
 //! (shortcuts) are left out.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const ROOT_DIR: &str = "INSTALLDIR";
+/// What the packages call the install root: the RAR set's, then the newer set's.
+const ROOT_DIRS: [&str; 2] = ["INSTALLDIR", "POL_BASE_DIR"];
 
 /// Where one of the package's files goes, how big it is, and its MD5 when the package has one
 /// (MsiFileHash: unversioned files).
@@ -50,7 +51,7 @@ fn safe_part(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-/// Reads the package at `msi`, with INSTALLDIR at `root`.
+/// Reads the package at `msi`, with its install root at `root`.
 pub fn read(msi: &Path, root: &Path) -> Result<Package, String> {
     let show = |e: std::io::Error| format!("{}: {e}", msi.display());
     let mut p = msi::open(msi).map_err(show)?;
@@ -72,7 +73,7 @@ pub fn read(msi: &Path, root: &Path) -> Result<Package, String> {
         paths: &mut HashMap<String, Option<PathBuf>>,
         depth: usize,
     ) -> Result<Option<PathBuf>, String> {
-        if id == ROOT_DIR {
+        if ROOT_DIRS.contains(&id) {
             return Ok(Some(root.to_path_buf()));
         }
         if let Some(p) = paths.get(id) {
@@ -89,7 +90,7 @@ pub fn read(msi: &Path, root: &Path) -> Result<Package, String> {
                 }),
                 None => None,
             },
-            _ => None, // TARGETDIR, or a folder of the system's: not under INSTALLDIR
+            _ => None, // TARGETDIR, or a folder of the system's: not under the root
         };
         paths.insert(id.to_string(), p.clone());
         Ok(p)
@@ -128,6 +129,10 @@ pub fn read(msi: &Path, root: &Path) -> Result<Package, String> {
         let size = r["FileSize"].as_int().unwrap_or(0).max(0) as u64;
         let md5 = hashes.get(&key).copied();
         files.insert(key, Target { path: base.join(safe_part(&name)?), size, md5 });
+    }
+
+    if files.is_empty() {
+        return Err(format!("{}: laid out in a way the launcher does not know", msi.display()));
     }
 
     let mut media: Vec<(i32, String)> = Vec::new();

@@ -9,9 +9,16 @@ gameui works on the menu manager's windows:
   window_row_at     (wraps) the row under a point
   window_row_point  (wraps) the cursor row's point
   menu_text_draw    (wraps) the lobby windows' text
+  sprite_draw       (wraps) one sprite, a glyph or a picture, thiscall
+  sprite_draw_sized (wraps) the same at a scale, which may call the first
+  moji_draw         (wraps) a line of the chat's font, thiscall
   compass_draw      (wraps) the compass and the clock beside it
 
 The window draw must call the tick first.
+
+contact works on the player's movement:
+
+  contact_actor     (wraps) whether a character in the way holds the player
 """
 import re
 import sys
@@ -31,8 +38,16 @@ PATTERNS = {
                         '85 C0 89 44 24 08 74 22',
     'menu_text_draw': '53 8B 5C 24 08 56 8B 74 24 10 57 8B 7C 24 18 57 56 '
                       '8D 44 24 20 53 8D 4C 24 20 50 51 E8',
+    'sprite_draw': '51 53 55 56 8B 71 14 8D 59 04 57 8B CB E8 ? ? ? ? '
+                   '89 44 24 10 8B 44 24 28 33 FF 85 C0 7E 13',
+    'sprite_draw_sized': '83 EC 0C 53 55 56 8B F1 57 8B 6E 14 8D 4E 04 '
+                         '89 6C 24 18 89 4C 24 14 E8 ? ? ? ? D9 44 24 28',
+    'moji_draw': '83 EC 08 53 55 56 57 8B 7C 24 30 8B E9 8B C7 8B CF '
+                 'C1 F8 06 C1 F9 02 83 E0 03 8B D7 83 E1 03',
     'compass_draw': '81 EC 9C 00 00 00 53 55 56 8B D9 57 89 5C 24 40 E8 '
                     '? ? ? ? 8B CB E8 ? ? ? ? 8B CB E8 ? ? ? ? 8A 43 0D',
+    'contact_actor': '83 EC 1C 55 56 57 8B F9 E8 ? ? ? ? D9 5C 24 0C 8B CF '
+                     '33 ED E8 ? ? ? ? 3C 03 0F 83',
 }
 ADDRESSES = ('menu_window_tick',)
 

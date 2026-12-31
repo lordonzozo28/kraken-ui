@@ -44,6 +44,7 @@
 #include "gwin.h"
 #include "plat.h"
 #include "../modern.h"
+#include "../mods/mods.h"
 
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -1198,6 +1199,8 @@ static void push_event(lua_State *L, const struct xi_event *e)
 		lua_setfield(L, -2, "flags");
 		lua_pushboolean(L, e->down);
 		lua_setfield(L, -2, "down");
+		lua_pushboolean(L, e->bound);
+		lua_setfield(L, -2, "bound");
 	}
 }
 
@@ -1394,10 +1397,12 @@ void addons_init(const AddonsSetup *s)
 	guard_install();
 #endif
 	xi_events_add(&g_lua_client);
+	xi_lua_ipc_init();
 	xi_addon_commands_init();
 	xi_input_set_layer(&g_gui_layer);
 	xi_input_on_quit(addons_shutdown);
 	xi_gui_init();
+	mods_init();
 	xi_log("data in %s", xi_data_dir());
 	/*
 	 * The host's addresses go to Lua as numbers, and ffi.cast takes one
@@ -1439,6 +1444,7 @@ void addons_frame(void)
 	xi_prof_frame();
 	xi_manage_frame();
 	watchdog_frame(); /* (heal) a watched addon that went down, started again */
+	mods_frame();
 	for (unsigned i = 0; i < g_naddons; ++i) {
 		Addon *a = g_addons[i];
 
@@ -1458,6 +1464,8 @@ void addons_frame(void)
 		xi_gui_begin(w, h);
 		xi_frame_draw("present");
 		draw_run(w, h);
+		xi_gui_mods();
+		xi_gui_mod_settings();
 		xi_gui_gamepad();
 		xi_gui_end();
 		xi_panel_frame(); /* the touch panel's band (iOS portrait), its own ImGui frame */

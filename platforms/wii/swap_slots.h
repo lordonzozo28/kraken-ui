@@ -1,10 +1,11 @@
 /*
- * Slots of the kept swap file (mmu_wii.c). Slots are 4 KB, eight to a 32 KB
- * group. A group is one page of libdvm's cache, and one cluster on a card
- * with 32 KB clusters, so writing whole free groups sends one transfer with
- * no read first. A cursor walks the file so writes go in order, which SD
- * cards take fastest. A group is reused once all eight slots are free. With
- * no free group, single slots are handed out, one write each.
+ * Slots of the kept swap file (mmu_wii.c). Slots are 4 KB, sixteen to a 64 KB
+ * group. SD cards take whole 64 KB pieces, in order, with little trouble. A
+ * smaller piece or one with a hole makes the card move data about, and it then
+ * keeps a write waiting for 0.1 to 1 s: timed on a real card, 160 ms of such
+ * waits a MB for 32 KB pieces and 30 for 64 KB ones. So only whole groups are
+ * written, and a cursor walks the file. A group is reused once all its slots
+ * are free. With no free group, single slots are handed out, one write each.
  *
  * Pure code: the caller holds the slow path's lock.
  * tests/wii_swap_slots_test.c checks it on the host.
@@ -14,11 +15,11 @@
 #include <stdint.h>
 #include <string.h>
 
-#define SWAP_GROUP 8u /* slots a group */
+#define SWAP_GROUP 16u /* slots a group */
 
 struct SwapSlots {
 	uint32_t groups; /* the file's */
-	uint8_t *live; /* [group] its slots in use, 0..8 */
+	uint8_t *live; /* [group] its slots in use, 0..SWAP_GROUP */
 	uint32_t *bits; /* [slot / 32] bit slot % 32: in use */
 	uint32_t cursor; /* the next group to look at */
 	uint32_t one; /* the next slot to look at for a single one */
@@ -26,7 +27,7 @@ struct SwapSlots {
 	uint32_t free_groups;
 };
 
-/* live: `groups` bytes; bits: (groups * 8 + 31) / 32 words */
+/* live: `groups` bytes; bits: (groups * SWAP_GROUP + 31) / 32 words */
 static inline void swap_slots_init(struct SwapSlots *s, uint32_t groups,
 				   uint8_t *live, uint32_t *bits)
 {

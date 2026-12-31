@@ -2,7 +2,8 @@
 
 Every setting the client has, grouped by what it changes rather than where it lives. In game, the
 player-facing ones are under **Config › Advanced** (`host/modern.c`), in nine pages: Display,
-Graphics, Shadows, Lighting, Atmosphere, Water, Interface, Gamepad and Addons. The tree is at the end.
+Graphics, Shadows, Lighting, Atmosphere, Water, Interface, Gamepad and Addons. A native mod's settings
+are in a window of its own ([Mods](#mods)). The tree is at the end.
 
 Sources, as the tables abbreviate them:
 
@@ -19,14 +20,14 @@ never switched on, whatever the menu, `fx.txt` or the command line say:
 
 - the log says which and why
   (`[recomp] feature draw_distance off for build 2009-07-09: needs a client from 2025-11-12 or later`);
-- `host64 --features` prints the table as JSON;
+- `host64 --features` prints the table as JSON, with the graphics back ends and the mods;
 - `runtime.json` beside a build carries it for the launcher.
 
 See [Features by client build](#features-by-client-build) at the end.
 
 Defaults are the code's. `fx` is on (1). `FFXI_FX=0` turns every scene effect off, and the keys below it keep
 their values for when it is on. Android builds have no Graphics, Shadows, Lighting, Atmosphere or
-Water page and no Display › FPS Counter row; Addons shows only with `--android-addons 1`.
+Water page and no Display › FPS Counter row; `--android-addons 0` takes out Addons.
 
 ---
 
@@ -42,7 +43,6 @@ Water page and no Display › FPS Counter row; Addons shows only with `--android
 | Background (world) resolution | | | | `FFXIBackground` | The world is drawn at the window's size times `render_scale` (below). `FFXI_WORLD_SIZE=<w>x<h>` sets another size; `FFXI_WORLD_SIZE=config` uses the settings file's (2048 / 4096 / 6144 / 8192, next start). Not on the Wii or Switch |
 | Frame rate | Display › [Performance] Frame Rate | | `--fps-divisor`, `--fps-limit` | | 30 (as shipped), 60 (default), 120, 144 or Uncapped (the last three only in game builds with frame sites in `recomp/meta/builds.json`, from `tools/version/frame_sites.py`; in others `--fps-divisor 0` is the game's own uncapped pacing, the world as fast as the frames). 60, 120 and 144 run uncapped held to that rate (60 only in those builds; in others it is the game's own pacing) (`--fps-limit n`; `FFXI_FPS_LIMIT=n` overrides); 30 does too where frames are timed to the display (`FFXI_DISPLAY_PACE`, [running.md](running.md#environment-variables)); uncapped keeps the world at its speed. `FFXI_VSYNC=0` lets it past the display. Behind another app, uncapped is held to 30 (`FFXI_BG_FPS`). The menus before the game keep the pace they have at 30 fps |
 | FPS counter | Display › [Performance] FPS Counter | `fps` | | | 1 shown |
-| Map | Display › [Map] Map | | | | Full Screen / Box; the `mapbox` mod, mods.cfg `[mapbox] on` (and `x`, `y`, `size`). Box puts the map (Main menu › Map) in a square over the world. You walk and turn the camera with it open, your marker follows you, the wheel zooms it, a left drag moves it and M closes it. Shift+drag moves the box and Shift+wheel sizes it, kept at once; the first open in a run says so in the chat log. Only in game builds with the mod's sites (`mods/mapbox/sites.json`); elsewhere the mod is not built and the row is absent |
 | GPU pick (Vulkan) | | | | | `FFXI_GPU` env |
 
 ## 2. Image quality and color
@@ -180,6 +180,7 @@ when its texture is mostly green. `FFXI_GRASS_LOG=1` logs each ground texture an
 
 | Setting | Menu | CLI | App | Default / range |
 |---|---|---|---|---|
+| Language of the game's text | | `--language en\|ja` | `FFXILanguage` | English / Japanese; next start |
 | Nameplate shape | Interface › [Nameplates] Shape | `--nameplates fix\|off` | `FFXINameplates` | Fixed (4:3) / Stretched; modern.cfg `nameplates` |
 | Nameplate size | Interface › [Nameplates] Size | `--nameplate-scale s\|sxXsy` | `FFXINameplateScale` | 1 (0.5–2 menu, 0.25–4 CLI); modern.cfg `nameplate_scale` |
 | Hide Trust | Interface › [Menus: Content] Trust | | | Show |
@@ -189,11 +190,39 @@ when its texture is mostly green. `FFXI_GRASS_LOG=1` logs each ground texture an
 | Hide Unity | Interface › [Menus: Status Pages] Unity | | | Show |
 | Hide Job Points | Interface › [Menus: Status Pages] Job Points | | | Show |
 | Hide Alter Ego Points | Interface › [Menus: Status Pages] Alter Ego Points | | | Show |
-| Item list rows | Interface › [Menus: Item Lists] Rows | | | 10 (10–30); the `itemrows` mod, mods.cfg `[itemrows] rows`. The Items list and the Mog House's inventory and storage lists, from the next time one opens. Only in game builds with the mod's sites (`mods/itemrows/sites.json`); elsewhere the mod is not built and the row is absent |
 | Menu buttons without the PC's light rim on their top and left edges, as on the PS2 (after [portfix](https://github.com/voetre/portfix)) | (fx.txt only), with Graphics › PS2 Accuracy | | fx `fix_button_rims` | 1 PS2; 0 as the PC draws them |
 | High Res Glyphs | Interface › [Text] High Res Glyphs | | | On / Off; modern.cfg `hires_glyphs`, `FFXI_HIRES_GLYPHS=0` for a run. The texture pack's glyph entries: the menu title font (`menu2fon`), the small label font and the nameplate font (`font/font`) as distance fields the shader cuts sharp at any size (Metal, Vulkan; `<hash>_<w>x<h>_sdf.dds`, `_sdfa.dds` premultiplied, made by `tools/make_menu2fon.py --sdf` and `tools/make_font_font.py`), and an 8x title font for the other back ends (`_hr.dds`). Off: the game's own images, or the ordinary pack entries. Takes at once |
+| Font textures | Interface › [Text] Font Textures | | | On / Off; modern.cfg `font_textures`. The bundled texture pack, apart from its High Res Glyphs entries, which have their own row. Off: the game's own images. Takes at once, and at the sign-in screen from the next start |
+| Vector status icons | Interface › [Text] Vector Status Icons | | | On / Off; modern.cfg `vector_icons`. Off: the game's own icons. Takes at once |
 | Addon scale | Interface › [Addons] Addon Scale | | | 1 (0.5–3), apart from UI Scale; modern.cfg `addon_scale`. Addons draw, place and get the mouse in their own pixels, the back buffer's over this (Windower's UI resolution, Ashita's screen size); the overlay scales them up, ImGui's text made at that size |
 | Command key (macOS, iOS) | Interface › [Keyboard] Command Key | | | Command / Ctrl; modern.cfg `cmd_ctrl`. Ctrl: Command is the game's Ctrl on its side (DirectInput and window messages), and a Ctrl bind of an addon fires with it; the overlay's own text fields keep Command. On macOS the menu bar's Command shortcuts (Hide, Close, Minimize, Settings) are off while it is on, all but Quit (Command-Q) |
+
+### Mods
+
+Native mods are switched on Config › Addons, beside the Lua addons, or with `/addon load|unload <mod>`.
+It applies at once. A mod with settings has a Settings button there, which opens its window.
+`/addon settings <mod>` opens and closes it too. The window needs a mouse or touch. Settings are in
+`mods.cfg`, one section for each mod. The switch is `[mods] <mod>=on|off`.
+
+| Mod | Settings | Default |
+|---|---|---|
+| `minimap` (off) | Direction, Markers, Standing Still, Zoom, Size, Opacity | North Up / All / Show / 1 / 0.22 / 1; `turn`, `dots`, `fade`, `zoom`, `size`, `opacity`. The wheel zooms the map, Shift+drag moves it, Shift+wheel sizes it. `/minimap` hides it until the next time. Also `/minimap zoom\|size\|opacity [n]`, `reset` |
+| `tparty` (off) | Party TP, Target HP % | On / On |
+| `multibox` | Other Characters, Formation, Follow Distance, Collision, Auto-Party | On / Default / 2 / Off / On; see [multibox.md](multibox.md) |
+| `mapbox` (off) | Size | 0.7; `size`, `x`, `y`. Puts the map (Main menu › Map) in a square over the world. You walk and turn the camera with it open, your marker follows you, the wheel zooms it, a left drag moves it and M closes it. Shift+drag moves the box and Shift+wheel sizes it, kept at once; the first open in a run says so in the chat log. Only in game builds with the mod's sites (`mods/mapbox/sites.json`); elsewhere the mod is not built |
+| `itemrows` | Rows | 10 (10–30); `rows`. The Items list and the Mog House's inventory and storage lists, from the next time one opens. Only in game builds with the mod's sites (`mods/itemrows/sites.json`); elsewhere the mod is not built |
+| `autotarget` | Health, Claim, Swipe | Any / Any / On; `health`, `claim`, `swipe`. When the game picks a target for you (the target cursor opening, Tab with nothing to cycle to), it takes the nearest enemy after you: engaged, and unclaimed or claimed by your party. One in front of you or the camera comes before one behind. Health: lowest or highest first. Claim: unclaimed (yellow) or claimed (red) first. With none, the game picks as before. Swipe: on a touch screen a quick sideways swipe targets the nearest thing beside the target on screen, in the camera's view; with nothing there the target stays. Chat: `/autotarget health any|lowest|highest`, `claim any|unclaimed|claimed`, and `left|right` (the swipes, for a key bind). Only in game builds with the mod's sites (`mods/autotarget/sites.json`) |
+| `touch` (off) | One switch for each touch control or menu | All on; `[touch] <part>=1\|0`. See [mods.md](mods.md#touch-ui) |
+| `timers` | Left, Top | 0.78 / 0.30; `x`, `y`, as parts of the screen |
+
+Gear Rules is a part of the `touch` mod. It opens from Equipment › Gear Rules or `/gear`.
+
+| Gear Rules | Where |
+|---|---|
+| Gear Rules keys: a key per mode, the weapon lock, and Gear | On; Equipment › Gear Rules › Modes, or drag them; mods.cfg `[gear] keys`, `keys_x`, `keys_y` |
+| Gear Rules, seeing why | Equipment › Gear Rules › Try it: pick an action, and see what each slot would wear and which rules fit |
+| Gear Rules, the game's 200 sets | Equipment › Gear Rules › Sets › Import |
+| Gear Rules commands, for macros | `/gear mode <name> [value\|next\|back]`, `/gear lock\|unlock\|flip <slot\|weapons\|all>`, `/gear wear <set>`, `/gear on\|off\|flip`, `/gear reload`; quote names with spaces |
 
 ### Gamepad
 
@@ -203,7 +232,10 @@ in its place. It is also in the Advanced list.
 
 - Each row is a function, set to a button (None, A, B, X, Y, LB, RB, LT, RT, L Stick, R Stick,
   Start, Back, the D-pad).
-- A button given to one function is taken from the function that had it, which is left with none.
+- A button given to one function is swapped with the function that had it.
+- Confirm, Cancel, Main Menu and the menu directions always keep a button (`host/pad_buttons.h`).
+  iOS and Android give a missing one its default back at the start.
+- Reset Buttons puts every button back to its default.
 - A change is written at once and the game reads the map again (window message `0x800b`), so it
   applies without a restart.
 - Button names are an Xbox pad's. SDL lays every pad out as one (A is the bottom face button).
@@ -217,7 +249,9 @@ in its place. It is also in the Advanced list.
 Select (a click, Enter, or the pad's confirm) on a row to make it listen. Its box says what to do,
 and the next button pressed on the controller (a trigger too) is that function's. Escape cancels;
 Backspace or Delete clears the row to None. The game ignores the controller while a row listens.
-Left and right still step through the list.
+Left and right still step through the list, and the buttons passed on the way stay where they were.
+
+On iOS and Android a button row also listens to the touch controls. Sticks rows need a controller.
 
 Sticks is not the game's map but the controller's own: which of its axes each stick axis is
 (`host/padmap.c`). It is for a controller SDL reads wrong (a handheld's built-in sticks).
@@ -305,6 +339,7 @@ Not for players.
 | GPU validation | `FFXI_VK_VALIDATION`, `FFXI_D3D12_DEBUG` |
 | World | `FFXI_LODLOG`, `FFXI_WATERLOG`, `FFXI_PRIMELOG` |
 | Files / net | `FFXI_DATS_TRACE`, `FFXI_NET_TRACE` |
+| Gear Rules | `FFXI_GEAR_TRACE`: log each piece of gear that is sent |
 | Recompiler | `FFXI_RECOMP_TRACE`, `FFXI_RECOMP_MISSING` |
 | Profiling | `FFXI_PROFILE`, `FFXI_SAMPLE`, `FFXI_GPU_TIMES` |
 | Frame trace | `/frametrace [seconds] [gpu]`, `FFXI_FRAMETRACE=<seconds>`, `FFXI_FRAMETRACE_GPU=1`. One CSV row a frame: the frame's parts, the CPU's time by part (`cpu_*_ms`, adding up to the frame), counters, and the GPU's time (`gpu_ms`; by pass with `gpu`, and the sun's zone layer by cascade in `sh_ms0`-`sh_ms3`; on Metal its vertex stage, the gap before its pixels start, and its pixels in `gpu_shadow_verts_ms`, `gpu_shadow_gap_ms` and `gpu_shadow_pixels_ms`). `amb_step`: the largest change of an ambient or sun colour channel since the last frame, 0-1. `ao_ran`: scene AO was made this frame; `ao_bound`: the zone's draw used it (1 or 0, empty when not drawn). A summary goes to the log and `frametrace-<time>-summary.txt`. Report: `tools/debug/frametrace_report.py` (`--compare` for two runs) |
@@ -334,8 +369,7 @@ Config
     ├── Display
     │   ├── [Window] ........ Window Mode, Resolution
     │   ├── [Scaling] ....... UI Scale, Interface Shape, Background Resolution
-    │   ├── [Performance] ... Frame Rate, FPS Counter
-    │   └── [Map] ........... Map (the mapbox mod)
+    │   └── [Performance] ... Frame Rate, FPS Counter
     ├── Graphics
     │   ├── [Quality] ....... Overall Quality, Renderer, Anti-Aliasing, Texture Filtering, Sharpening
     │   ├── [Upscaling] ..... Upscaling, Render Scale, Upscale Sharpening
@@ -365,16 +399,15 @@ Config
     │   ├── [Menus: Content]  Trust, Mounts, Geomancy
     │   ├── [Menus: Status Pages] Master Levels, Unity, Job Points, Alter Ego Points
     │   ├── [Menus: Buttons]  Button Edges
-    │   ├── [Text] .......... High Res Glyphs
+    │   ├── [Text] .......... High Res Glyphs, Font Textures, Vector Status Icons
     │   ├── [Addons] ........ Addon Scale
-    │   ├── [Keyboard] ...... Command Key (macOS, iOS)
-    │   └── [Menus: Item Lists] Rows (the itemrows mod)
+    │   └── [Keyboard] ...... Command Key (macOS, iOS)
     ├── Gamepad (also the game's Gamepad buttons)
     │   ├── [Buttons] ....... Select / Confirm, Cancel, Active Window, Main Menu, Autorun,
     │   │                     Macro Palette (Ctrl), Macro Palette (Alt), Heal / Lock Target,
     │   │                     Change View, Target Nearby NPC, Map, Hide Menus, Logout, Soft Keyboard
     │   └── [Menu Directions] Up, Down, Left, Right
-    └── Addons .............. one row an installed addon (xi, Ashita, Windower)
+    └── Addons .............. one row a native mod or installed addon (xi, Ashita, Windower)
 ```
 
 Set before the game starts, so not in the game's menus: server and sign-in, game data (texture

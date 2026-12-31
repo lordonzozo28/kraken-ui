@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 
 #include <gccore.h>
+#include <ogc/lwp_watchdog.h>
 #include <wiiuse/wpad.h>
 
 #include "launcher_app.h"
@@ -298,7 +299,8 @@ static int g_ptr, g_px, g_py;
 
 /*
  * Every Wii Remote's buttons and its Classic Controller's, held pointing at
- * the TV, and the first pointer on the screen.
+ * the TV, the stick of what is plugged in, and the first pointer on the
+ * screen.
  */
 uint32_t xl_poll(void)
 {
@@ -316,10 +318,13 @@ uint32_t xl_poll(void)
 		if (!d || d->err != WPAD_ERR_NONE)
 			continue;
 		int classic = d->exp.type == WPAD_EXP_CLASSIC;
+		const joystick_t *js = classic ? &d->exp.classic.ljs :
+				       d->exp.type == WPAD_EXP_NUNCHUK ?
+						 &d->exp.nunchuk.js :
+						 NULL;
 
-		held |= xi_l_buttons(d->btns_h, classic,
-				     classic ? d->exp.classic.ljs.ang : 0.0f,
-				     classic ? d->exp.classic.ljs.mag : 0.0f);
+		held |= xi_l_buttons(d->btns_h, classic, js ? js->ang : 0.0f,
+				     js ? js->mag : 0.0f);
 		if (!g_ptr && d->ir.valid) {
 			/* The pointer spans 640 units; the canvas is wider. */
 			g_ptr = 1;
@@ -372,10 +377,20 @@ static void draw_menu(const struct XiLauncher *l, int game_found)
 	snprintf(line, sizeof(line),
 		 game_found ? "Game: %s" : "Game folder not found: %s",
 		 l->s.game);
+	if (l->usb_missing) {
+		game_found = 0;
+		snprintf(line, sizeof(line),
+			 "The game could not find the USB drive.");
+	} else if (xi_ls_on_usb(&l->s) && !l->have_usb) {
+		snprintf(
+			line, sizeof(line),
+			"No USB drive found. Plug it in, or pick the SD card.");
+	}
 	xl_text_fit(36, 414, game_found ? XL_GREY : XL_RED, line, 568, 0);
 	xl_frame_end(l->cursor == XI_LR_SERVER || l->cursor == XI_LR_REMEMBER ||
 				     l->cursor == XI_LR_WIDE ||
-				     (l->cursor == XI_LR_GAME && l->have_usb) ?
+				     l->cursor == XI_LR_FPS ||
+				     l->cursor == XI_LR_PLACE ?
 			     "A: Choose    Left / Right: Change    HOME: Exit" :
 			     "A: Choose    HOME: Exit");
 }
@@ -483,17 +498,34 @@ static void leave(struct XiLauncher *l)
 	l->dirty = 0;
 }
 
+#define USB_TRY_MS 2000
+
 int xl_menu(struct XiLauncher *l, int had_file)
 {
 	char checked[XI_L_PATH] = "";
 	int found = 0;
+	uint64_t usb_tried = 0;
 
 	for (;;) {
 		uint32_t pressed = xl_poll();
 		int act = xl_stop_asked() ?
 				  XI_LA_EXIT :
 				  xi_l_step(l, pressed, g_ptr, g_px, g_py);
+		/* A drive plugged in, or awake, after the launcher started. */
+		if (xi_ls_on_usb(&l->s) && !l->have_usb &&
+		    l->screen == XI_LSCR_MENU &&
+		    (!usb_tried ||
+		     diff_msec(usb_tried, gettime()) > USB_TRY_MS)) {
+			l->have_usb = xl_usb_mount();
+			usb_tried = gettime();
+			if (l->have_usb) {
+				l->usb_missing = 0;
+				found = exists(l->s.game);
+			}
+		}
 		if (strcmp(checked, l->s.game)) {
+			if (checked[0])
+				l->usb_missing = 0;
 			snprintf(checked, sizeof(checked), "%s", l->s.game);
 			found = exists(l->s.game);
 		}

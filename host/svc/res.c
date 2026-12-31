@@ -1032,6 +1032,116 @@ char *res_utf8_dup(const char *in, int flags)
 	return p;
 }
 
+struct sjis_rev {
+	uint16_t cp, sjis;
+};
+
+/* Rows ED and EE repeat characters of FA to FC, which Windows prefers. */
+static int sjis_rank(uint16_t sjis)
+{
+	int lead = sjis >> 8;
+
+	return lead == 0xED || lead == 0xEE ? 0x10000 + sjis : sjis;
+}
+
+static int sjis_rev_cmp(const void *a, const void *b)
+{
+	const struct sjis_rev *x = a, *y = b;
+
+	if (x->cp != y->cp)
+		return x->cp < y->cp ? -1 : 1;
+	return sjis_rank(x->sjis) - sjis_rank(y->sjis);
+}
+
+/* The Shift-JIS double-byte character for a code point, or 0. */
+static uint16_t sjis_of(uint32_t cp)
+{
+	/* Keyboards differ from Windows on these: it has the second one. */
+	static const uint16_t same[][2] = {
+		{ 0x301C, 0xFF5E }, { 0x2212, 0xFF0D },
+		{ 0x2016, 0x2225 }, { 0x2014, 0x2015 },
+		{ 0x00A2, 0xFFE0 }, { 0x00A3, 0xFFE1 },
+		{ 0x00AC, 0xFFE2 }, { 0 },
+	};
+	static struct sjis_rev rev[60 * 189];
+	static size_t nrev;
+
+	if (!nrev) {
+		for (int lead = 0x81; lead <= 0xFC; ++lead)
+			for (int trail = 0x40; trail <= 0xFC; ++trail) {
+				uint32_t c = res_sjis_char((uint8_t)lead,
+							   (uint8_t)trail);
+
+				if (c)
+					rev[nrev++] = (struct sjis_rev){
+						(uint16_t)c,
+						(uint16_t)(lead << 8 | trail)
+					};
+			}
+		qsort(rev, nrev, sizeof(rev[0]), sjis_rev_cmp);
+	}
+	for (size_t i = 0; same[i][0]; ++i)
+		if (cp == same[i][0]) {
+			cp = same[i][1];
+			break;
+		}
+
+	size_t lo = 0, hi = nrev;
+
+	while (lo < hi) {
+		size_t mid = (lo + hi) / 2;
+
+		if (rev[mid].cp < cp)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo < nrev && rev[lo].cp == cp)
+		return rev[lo].sjis;
+	/* FFXI's Latin row (ffxi_latin) */
+	if (cp >= 0xA0 && cp <= 0xFF)
+		return (uint16_t)(0x8500 + cp - (cp < 0xBF ? 0x40 : 0x3F));
+	return 0;
+}
+
+size_t res_sjis(const char *utf8, char *out, size_t cap)
+{
+	const uint8_t *p = (const uint8_t *)utf8;
+	size_t n = 0;
+
+	if (!cap)
+		return 0;
+	while (*p) {
+		uint32_t c = *p++;
+		uint16_t s;
+
+		if (c >= 0x80) {
+			int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+
+			c &= 0x3Fu >> more;
+			for (; more && (*p & 0xC0) == 0x80; --more)
+				c = c << 6 | (*p++ & 0x3F);
+		}
+		if (c < 0x80)
+			s = (uint16_t)c;
+		else if (c == 0xA5) /* the yen sign has the backslash's code */
+			s = 0x5C;
+		else if (c >= 0xFF61 && c <= 0xFF9F) /* half-width katakana */
+			s = (uint16_t)(c - 0xFF61 + 0xA1);
+		else
+			s = sjis_of(c);
+		if (!s)
+			s = '?';
+		if (n + (s > 0xFF ? 2 : 1) >= cap)
+			break;
+		if (s > 0xFF)
+			out[n++] = (char)(s >> 8);
+		out[n++] = (char)s;
+	}
+	out[n] = 0;
+	return n;
+}
+
 /* ---- icons ---- */
 
 void res_icon_free(ResIcon *icon)
@@ -1137,6 +1247,126 @@ uint8_t *res_icon_rgba(const ResIcon *icon)
 			o[3] = (uint8_t)(a > 255 ? 255 : a);
 		}
 	}
+	return out;
+}
+
+/* ---- zone maps ---- */
+
+/*
+ * A map file is a list of chunks with 16-byte headers: a name, then a u32
+ * whose low 7 bits are the type and the next 19 the size in 16-byte units.
+ * The image chunk (type 0x20) holds a flag byte, a 16-byte name and a
+ * BITMAPINFOHEADER. Flag 0xA1 is DXT3, rows top down. Flag 0xB1 is 8-bit
+ * with a B, G, R, A palette, rows bottom up. Map alpha is not real alpha,
+ * so it is dropped.
+ */
+enum {
+	MAP_CHUNK_IMAGE = 0x20,
+	MAP_DXT3 = 0xA1,
+	MAP_PALETTE = 0xB1,
+	MAP_HEADER = 0x11 + 40,
+	MAP_MAX = 1024,
+};
+
+static void rgb565(uint16_t c, uint8_t out[3])
+{
+	out[0] = (uint8_t)((c >> 11) * 255 / 31);
+	out[1] = (uint8_t)((c >> 5 & 63) * 255 / 63);
+	out[2] = (uint8_t)((c & 31) * 255 / 31);
+}
+
+static int map_dxt3(const uint8_t *q, size_t n, int w, int h, uint8_t *out)
+{
+	if (memcmp(q, "3TXD", 4) || (w | h) & 3 ||
+	    n < 12 + (size_t)w * (size_t)h)
+		return 0;
+	q += 12;
+	for (int by = 0; by < h; by += 4) {
+		for (int bx = 0; bx < w; bx += 4, q += 16) {
+			uint8_t c[4][3];
+			uint32_t bits = rd32(q + 12);
+
+			rgb565(rd16(q + 8), c[0]);
+			rgb565(rd16(q + 10), c[1]);
+			for (int k = 0; k < 3; ++k) {
+				c[2][k] =
+					(uint8_t)((2 * c[0][k] + c[1][k]) / 3);
+				c[3][k] =
+					(uint8_t)((c[0][k] + 2 * c[1][k]) / 3);
+			}
+			for (int j = 0; j < 16; ++j) {
+				uint8_t *o = out + (((size_t)(by + (j >> 2)) *
+							     (size_t)w +
+						     (size_t)(bx + (j & 3))) *
+						    4);
+
+				memcpy(o, c[bits >> (2 * j) & 3], 3);
+				o[3] = 255;
+			}
+		}
+	}
+	return 1;
+}
+
+static int map_palette(const uint8_t *q, size_t n, int w, int h, uint8_t *out)
+{
+	const uint8_t *pal = q + 4, *px = pal + 1024;
+
+	if (n < 4 + 1024 + (size_t)w * (size_t)h)
+		return 0;
+	for (int y = 0; y < h; ++y) {
+		const uint8_t *row = px + (size_t)(h - 1 - y) * (size_t)w;
+
+		for (int x = 0; x < w; ++x) {
+			const uint8_t *c = pal + row[x] * 4;
+			uint8_t *o =
+				out + ((size_t)y * (size_t)w + (size_t)x) * 4;
+
+			o[0] = c[2];
+			o[1] = c[1];
+			o[2] = c[0];
+			o[3] = 255;
+		}
+	}
+	return 1;
+}
+
+uint8_t *res_map_rgba(uint32_t file_id, int *w, int *h)
+{
+	size_t n = 0, at = 0, size = 0;
+	uint8_t *d = res_file_read(file_id, &n), *out = NULL;
+
+	while (d && at + 16 <= n) {
+		uint32_t packed = rd32(d + at + 4);
+
+		size = (packed >> 7 & 0x7FFFF) * 16;
+		if ((packed & 0x7F) == MAP_CHUNK_IMAGE || !size)
+			break;
+		at += size;
+	}
+	if (d && size >= 16 + MAP_HEADER && size <= n - at &&
+	    (rd32(d + at + 4) & 0x7F) == MAP_CHUNK_IMAGE) {
+		const uint8_t *p = d + at + 16, *body = p + MAP_HEADER;
+		size_t left = size - 16 - MAP_HEADER;
+		int32_t pw = (int32_t)rd32(p + 0x15),
+			ph = (int32_t)rd32(p + 0x19);
+		int ok = 0;
+
+		if (rd32(p + 0x11) == 40 && pw > 0 && ph > 0 && pw <= MAP_MAX &&
+		    ph <= MAP_MAX)
+			out = malloc((size_t)pw * (size_t)ph * 4);
+		if (out && p[0] == MAP_DXT3)
+			ok = map_dxt3(body, left, pw, ph, out);
+		else if (out && p[0] == MAP_PALETTE && rd16(p + 0x1F) == 8)
+			ok = map_palette(body, left, pw, ph, out);
+		if (!ok) {
+			free(out);
+			out = NULL;
+		}
+		*w = pw;
+		*h = ph;
+	}
+	free(d);
 	return out;
 }
 
@@ -2180,4 +2410,9 @@ size_t res_sjis_from_utf8(const char *in, char *out, size_t cap)
 	if (cap)
 		out[w < cap ? w : cap - 1] = 0;
 	return w;
+}
+
+int res_default_lang(void)
+{
+	return g_default_lang;
 }

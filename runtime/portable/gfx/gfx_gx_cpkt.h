@@ -21,6 +21,7 @@ struct GxCpktStats {
 	 * end's own refusals
 	 */
 	uint64_t asked, drawn, refused, why[WL_D3D8_PKT_WHY_COUNT];
+	uint64_t retaken; /* drawn once GX was begun again (cpkt_ask) */
 	uint64_t no_list, wv_zero, not_armed;
 	/*
 	 * captures: armed, refused before begin (the build budget, the MEM2
@@ -87,7 +88,10 @@ struct GxCpktStats {
 
 struct GxCpkt {
 	int armed;
+	int retake; /* FFXI_GX_CHARS_FAST bit 16 */
 	struct Zone4 store; /* the characters' records */
+	struct Z4Heads *heads;
+	struct Z4HeadHeld held;
 	struct ZpTab *tab; /* their handles (the heap's) */
 	uint32_t sets; /* the light sets' slots (FFXI_GX_CPKT_SETS) */
 	/* the whole path's next group, as the front armed it */
@@ -188,6 +192,11 @@ static void cpkt_flush(struct GxCpkt *c)
 		c->store.st.flushed++;
 	while (c->store.lru_head)
 		zone4_drop(&c->store, c->store.lru_head);
+	if (c->heads) {
+		c->heads->n = 0;
+		memset(c->heads->idx, 0, sizeof(c->heads->idx));
+	}
+	c->held.pkt = NULL;
 	wl_d3d8_cpkt_reset();
 }
 
@@ -464,6 +473,7 @@ static void cpkt_first(struct GxCpkt *c, const GfxDraw *d)
 		return;
 	}
 	z4_head_of(&e->head, d);
+	e->head_id = c->heads ? z4_heads_id(c->heads, &e->head) : 0;
 	e->has_head = 1;
 	const uint32_t slot = zp_ref(c->tab, &e->zslot, e);
 
@@ -578,12 +588,21 @@ static void cpkt_fell(struct GxCpkt *c)
  * the way's record as the front reads it (its head: the packet's vertex,
  * fragment, blend and depth keys)
  */
-static inline int cpkt_head(void *rec, GfxDraw *hd)
+static inline int cpkt_head(struct GxCpkt *c, void *rec, GfxDraw *hd)
 {
 	const struct Z4Entry *e = (const struct Z4Entry *)rec;
 
 	if (!e || !e->has_head)
 		return 0;
+	if (e->head_id && e->head_id != Z4_HEAD_NONE) {
+		uint32_t id = e->head_id;
+
+		/* The light key also uses the packet as scratch space. */
+		if (z4_head_give(hd, c->heads, id, &c->held, 0))
+			hd->vs.lighting = c->heads->h[id].vs.lighting;
+		return 1;
+	}
+	c->held.pkt = NULL;
 	z4_head_to(hd, &e->head);
 	return 1;
 }
@@ -598,6 +617,37 @@ static inline const WlGxDirectList *cpkt_glist(const struct GfxNative *x,
 		if (k->gl.shape == shape && k->gl.bytes)
 			return &k->gl;
 	return NULL;
+}
+
+/*
+ * The device's draw of a hit. It refuses while GX's state is unknown: after
+ * another target was drawn into (the silhouette pass) or cleared. With the bit
+ * on, the target is taken and GX begun here, as the whole path would, and the
+ * hit asked once more. A refusal sends nothing, so asking again is safe.
+ */
+static bool cpkt_ask(struct GxCpkt *c, WlD3d8Device *dev, struct Z4Entry *e,
+		     const WlD3d8CpktIn *in, unsigned int dry,
+		     unsigned int *why)
+{
+	float vp[4];
+	uint32_t sc[4];
+
+	if (dry)
+		wl_d3d8_pkt_dry_next(dry == 1);
+	if (wl_d3d8_cpkt_draw(dev, e->rec, in, why))
+		return true;
+	if (!c->retake ||
+	    (*why != WL_D3D8_PKT_STATE && *why != WL_D3D8_PKT_TARGET))
+		return false;
+	wl_d3d8_pkt_exit(dev, WL_D3D8_PKT_EXIT_MISS);
+	if (!wl_d3d8_zgx_view(dev, vp, sc))
+		return false;
+	if (dry)
+		wl_d3d8_pkt_dry_next(dry == 1);
+	if (!wl_d3d8_cpkt_draw(dev, e->rec, in, why))
+		return false;
+	c->st.retaken++;
+	return true;
 }
 
 /*
@@ -631,10 +681,8 @@ static int cpkt_draw(struct GxCpkt *c, WlD3d8Device *dev,
 	WlD3d8CpktIn in = *in_;
 
 	in.list = g;
-	if (dry)
-		wl_d3d8_pkt_dry_next(dry == 1);
 	HC_BEGIN(WL_HC_CDEV);
-	const bool drawn = wl_d3d8_cpkt_draw(dev, e->rec, &in, why);
+	const bool drawn = cpkt_ask(c, dev, e, &in, dry, why);
 
 	HC_END(WL_HC_CDEV);
 	if (!drawn) {

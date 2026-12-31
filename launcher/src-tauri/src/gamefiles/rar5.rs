@@ -13,7 +13,9 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 const SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 /// how far into the first volume the signature may be (an SFX module comes first)
@@ -108,6 +110,7 @@ fn u32le(b: &[u8], p: &mut usize) -> Result<u32, String> {
 }
 
 /// The archive path as a relative path under the destination: no root, no "..".
+#[cfg(test)]
 fn safe_path(name: &str) -> Option<PathBuf> {
     let p = PathBuf::from(name.replace('\\', "/"));
     let mut out = PathBuf::new();
@@ -255,7 +258,9 @@ impl Archive {
 
     /// Unpacks the entries `want` picks into `dest` (the archive's folders kept), checking each
     /// file's CRC32. `progress` gets the bytes unpacked so far, the total of what is unpacked, and
-    /// the file being unpacked. Returns the files written.
+    /// the file being unpacked. Returns the files written. Only the tests need it: an install streams
+    /// each file with `unpack`.
+    #[cfg(test)]
     pub fn extract(
         &self,
         dest: &Path,

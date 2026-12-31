@@ -33,6 +33,7 @@
 #include <time.h>
 
 #include "d3d8.h"
+#include "d3d8_zgx_light.h"
 #include "gfx.h"
 #include "gfx_z4hoist.h"
 #include "gthread.h"
@@ -195,6 +196,7 @@ enum {
 	D_Present = 15,
 	D_GetBackBuffer = 16,
 	D_CreateTexture = 20,
+	D_CreateCubeTexture = 22,
 	D_CreateDepthStencilSurface = 26,
 	D_CopyRects = 28,
 	D_SetRenderTarget = 31,
@@ -1058,10 +1060,12 @@ struct HcRec {
 	uint16_t zslot;
 };
 static struct ZpTab g_hc_tab;
-static struct HcRec g_hc_rec[32];
+enum { HC_ROOM = 512 };
+static struct HcRec g_hc_rec[HC_ROOM];
 static int g_hc_nrec;
 static uint32_t g_hc_epoch;
-static uint64_t g_hc_set_key[32], g_hc_set_val[32], g_hc_set_diff, g_hc_set_cmp;
+static uint64_t g_hc_set_key[HC_ROOM], g_hc_set_val[HC_ROOM], g_hc_set_diff,
+	g_hc_set_cmp;
 static int g_hc_nsets;
 /*
  * the light inputs of the whole path's packet (the lights as fill_lights gave
@@ -1172,7 +1176,7 @@ static void hc_scene_draw(const struct GfxDraw *d)
 	if (!g_hc_pend || !d->native || !d->native->nops)
 		return;
 	if (g_hc_pend_lkey && hc_set_half(g_hc_pend_lkey) < 0 &&
-	    g_hc_nsets < 32) {
+	    g_hc_nsets < HC_ROOM) {
 		g_hc_set_key[g_hc_nsets] = g_hc_pend_lkey;
 		g_hc_set_val[g_hc_nsets++] = hc_set_val(d);
 	} else if (g_hc_pend_lkey && g_hc_pend_cmp) {
@@ -1196,7 +1200,7 @@ static void hc_scene_draw(const struct GfxDraw *d)
 	for (int i = 0; i < g_hc_nrec && !r; ++i)
 		if (g_hc_rec[i].key == key)
 			r = &g_hc_rec[i];
-	if (!r && g_hc_nrec < 32)
+	if (!r && g_hc_nrec < HC_ROOM)
 		r = &g_hc_rec[g_hc_nrec++], z4_head_of(&r->head, d),
 		r->key = key;
 	if (!r)
@@ -1206,7 +1210,8 @@ static void hc_scene_draw(const struct GfxDraw *d)
 }
 static struct D3d8CpktFns g_hc_fns = { &g_hc_tab, &g_hc_epoch, hc_set_half,
 				       hc_head,	  hc_run,      hc_arm,
-				       hc_taken,  hc_exit,     NULL };
+				       hc_taken,  hc_exit,     NULL,
+				       NULL,	  NULL };
 
 /*
  * a game's call that moves no state (LASTPIXEL set to its own value through the
@@ -1470,6 +1475,234 @@ static void cpkt_round2_checks(struct GfxNative *grp, void **ways)
 	d3d8_host_transform(2, keep);
 }
 
+/*
+ * FFXI_GX_CHARS_FAST bits 2 and 4: the walk's setters, the game's calls and
+ * groups in a random order, one hit in three drawn both ways and compared
+ */
+static void cpkt_hold_run(struct GfxNative *grp, uint32_t fast, uint32_t mut,
+			  struct D3d8CpktFront *d)
+{
+	static struct GfxPalStats pst;
+	static struct GfxPalSkin ps = { .st = &pst };
+	void *ways[4] = { NULL }, *keep = malloc(d3d8_state_bytes());
+	struct D3d8CpktFront f0, f1;
+	struct GfxNative pg = *grp;
+	uint32_t r = 0x9e3779b9u, view[16];
+	int scope = 0;
+	const int nrec = g_nrec;
+	const uint32_t vused = g_vused;
+
+	if (!keep)
+		return;
+	d3d8_state_save(keep);
+	zp_tab_init(&g_hc_tab);
+	memset(g_hc_rec, 0, sizeof(g_hc_rec));
+	g_hc_nrec = g_hc_nsets = 0;
+	pg.pal = &ps;
+	d3d8_host_get_transform(2, view);
+	d3d8_cpkt_hook(&g_hc_fns, 3, 0, 0);
+	d3d8_chars_fast(fast);
+	d3d8_cpkt_test_mutation(mut);
+	d3d8_cpkt_stats(&f0);
+	for (int k = 0; k < 30000; ++k) {
+		uint32_t w[26];
+
+		r ^= r << 13;
+		r ^= r >> 17;
+		r ^= r << 5;
+		const uint32_t v = r >> 8, on = v & 1;
+
+		switch (r & 63) {
+		case 0:
+			memset(w, 0, sizeof(w));
+			w[0] = on ? 3 : 1;
+			w[1] = w[2] = w[3] = fbits(on ? 0.25f : 0.5f);
+			w[17] = fbits(1.0f);
+			w[19] = fbits(100.0f);
+			w[21] = fbits(1.0f);
+			d3d8_host_light(v >> 1 & 1, w);
+			break;
+		case 1:
+			d3d8_host_light_enable(on, (int)(v >> 3 & 1));
+			break;
+		case 2:
+			d3d8_host_vs(on ? 0x112 : 0x152);
+			break;
+		case 3:
+			d3d8_host_tss(on, 1, 1 + (v >> 1 & 3));
+			break;
+		case 4:
+			game_call();
+			break;
+		case 5:
+			viewport(0, 0, on ? 640 : 320, 480);
+			break;
+		case 6:
+			view[12] = fbits((float)on);
+			d3d8_host_transform(2, view);
+			break;
+		case 7:
+			d3d8_host_rs(on ? 23 : 28, 1 + (v >> 1 & 1));
+			break;
+		case 8:
+			call(g_dev, D_SetRenderTarget, 2, g_bb, g_bbz);
+			viewport(0, 0, 640, 480);
+			break;
+		case 9: /* a scene a run is enough: most hits come after one */
+			if (v & 3)
+				break;
+			present_n(1);
+			break;
+		case 10:
+			d3d8_host_rs(60, v);
+			break;
+		case 11:
+			scope = !scope;
+			d3d8_chars_scope(scope);
+			break;
+		default:
+			(void)d3d8_chars_group(on ? &pg : grp, 2, 12,
+					       &ways[v >> 1 & 3]);
+		}
+	}
+	d3d8_cpkt_stats(&f1);
+	d3d8_cpkt_test_mutation(0);
+	d3d8_chars_fast(0);
+	d3d8_cpkt_hook(&g_hc_fns, 0, 0, 0);
+	if (scope)
+		d3d8_chars_scope(0);
+	for (int k = 0; k < 4; ++k)
+		d3d8_cpkt_ways_free(ways[k]);
+	game_call();
+	d3d8_state_load(keep);
+	free(keep);
+	g_nrec = nrec;
+	g_vused = vused;
+	d->hits = f1.hits - f0.hits;
+	d->held = f1.held - f0.held;
+	d->dry_compared = f1.dry_compared - f0.dry_compared;
+	d->dry_different = f1.dry_different - f0.dry_different;
+	memcpy(d->dry_first, f1.dry_first, sizeof(d->dry_first));
+}
+
+static void cpkt_hold_checks(struct GfxNative *grp)
+{
+	static struct D3d8CpktFront d[3];
+
+	cpkt_hold_run(grp, 0, 0, &d[0]);
+	cpkt_hold_run(grp, 6, 0, &d[1]);
+	cpkt_hold_run(grp, 6, 512, &d[2]);
+	printf("cpkt hold: off %llu hits, %llu held; on %llu hits, %llu held, %llu compared, %llu different%s%s\n",
+	       (unsigned long long)d[0].hits, (unsigned long long)d[0].held,
+	       (unsigned long long)d[1].hits, (unsigned long long)d[1].held,
+	       (unsigned long long)d[1].dry_compared,
+	       (unsigned long long)d[1].dry_different,
+	       d[1].dry_different ? ": " : "",
+	       d[1].dry_different ? d[1].dry_first : "");
+	CHECK(d[0].hits > 200 && !d[0].held && !d[0].dry_different,
+	      "cpkt hold: off, nothing held");
+	CHECK(d[1].held > 100 && d[1].dry_compared > 100 && !d[1].dry_different,
+	      "cpkt hold: a held hit's checks and packet the whole path's");
+	CHECK(d[1].hits == d[0].hits,
+	      "cpkt hold: the same groups hit with the checks held");
+	CHECK(d[2].dry_different > 0,
+	      "cpkt hold: a hold that ignores the lights and the stages caught");
+}
+
+/*
+ * FFXI_GX_CHARS_FAST bit 2: stage 1 set as the walk sets a reflection, its
+ * matrix another at every draw. Returns the hits of n groups past the first
+ * three.
+ */
+static uint32_t cpkt_cube_run(struct GfxNative *grp, int pal, uint32_t tex,
+			      uint32_t tci, uint32_t fast,
+			      struct D3d8CpktFront *d)
+{
+	static struct GfxPalStats pst;
+	static struct GfxPalSkin ps = { .st = &pst };
+	struct GfxNative pg = *grp;
+	struct D3d8CpktFront f0, f1;
+	void *ways = NULL, *keep = malloc(d3d8_state_bytes());
+	const int nrec = g_nrec;
+	const uint32_t vused = g_vused;
+	uint32_t m[16];
+
+	if (!keep)
+		return 0;
+	d3d8_state_save(keep);
+	d3d8_state_hold(keep, 1);
+	zp_tab_init(&g_hc_tab);
+	memset(g_hc_rec, 0, sizeof(g_hc_rec));
+	g_hc_nrec = g_hc_nsets = 0;
+	pg.pal = pal ? &ps : NULL;
+	d3d8_cpkt_hook(&g_hc_fns, 3, 0, 0);
+	d3d8_chars_fast(fast);
+	d3d8_host_tss(1, 1, 0x12);
+	d3d8_host_tss(1, 3, 2);
+	d3d8_host_tss(1, 4, 7);
+	d3d8_host_tss(1, 6, 2);
+	d3d8_host_tss(1, 0x18, 3);
+	d3d8_host_tss(1, 0xb, tci);
+	d3d8_host_texture(1, tex);
+	memset(m, 0, sizeof(m));
+	m[5] = m[10] = m[15] = fbits(1.0f);
+	d3d8_cpkt_stats(&f0);
+	for (int k = 0; k < 23; ++k) {
+		m[0] = fbits(1.0f + 0.01f * (float)k);
+		d3d8_host_transform(0x11, m);
+		if (k == 3)
+			d3d8_cpkt_stats(&f0);
+		(void)d3d8_chars_group(&pg, 2, 12, &ways);
+	}
+	d3d8_cpkt_stats(&f1);
+	d3d8_chars_fast(0);
+	d3d8_cpkt_hook(&g_hc_fns, 0, 0, 0);
+	d3d8_cpkt_ways_free(ways);
+	game_call();
+	d3d8_state_load(keep);
+	d3d8_state_hold(keep, 0);
+	free(keep);
+	g_nrec = nrec;
+	g_vused = vused;
+	d->dry_compared = f1.dry_compared - f0.dry_compared;
+	d->dry_different = f1.dry_different - f0.dry_different;
+	memcpy(d->dry_first, f1.dry_first, sizeof(d->dry_first));
+	/* (a hit the dry check takes is counted apart) */
+	return (uint32_t)(f1.hits - f0.hits + f1.dry - f0.dry);
+}
+
+static void cpkt_cube_checks(struct GfxNative *grp)
+{
+	enum { CUBE = 0x30001, FLAT = 0x10001 };
+	static struct D3d8CpktFront d, x;
+
+	call(g_dev, D_CreateCubeTexture, 6, 16, 1, 0, 21, 0, g_out);
+	const uint32_t cube = rd32(g_out);
+	const uint32_t flat = new_texture(16, 16, NULL);
+	const uint32_t on = cpkt_cube_run(grp, 1, cube, CUBE, 2, &d);
+
+	printf("cpkt cube: %u of 20 hits, %llu compared, %llu different%s%s\n",
+	       on, (unsigned long long)d.dry_compared,
+	       (unsigned long long)d.dry_different, d.dry_different ? ": " : "",
+	       d.dry_different ? d.dry_first : "");
+	CHECK(cube && on == 20,
+	      "cpkt cube: a turning cube a palette group does not sample hits (%u)",
+	      on);
+	CHECK(d.dry_compared && !d.dry_different,
+	      "cpkt cube: the hit's packet the whole path's (%llu compared)",
+	      (unsigned long long)d.dry_compared);
+	CHECK(!cpkt_cube_run(grp, 1, cube, CUBE, 0, &x),
+	      "cpkt cube: the bit off, the matrix is in the name");
+	CHECK(!cpkt_cube_run(grp, 1, flat, FLAT, 2, &x),
+	      "cpkt cube: a flat texture's matrix stays in the name");
+	CHECK(!cpkt_cube_run(grp, 1, flat, CUBE, 2, &x),
+	      "cpkt cube: a flat texture under a cube's coordinates too");
+	CHECK(!cpkt_cube_run(grp, 0, cube, CUBE, 2, &x),
+	      "cpkt cube: a group off the palette keeps its matrix");
+}
+
+#include "wii_d3d8ui_mesh.h"
+
 static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -1641,6 +1874,16 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 		      g_hc_runs == runs0 + 2 && g_hc_last.lkey != k0,
 	      "cpkt: a light's colour another, its set unknown (a miss, kept by the whole path), then a hit under the new key (sets %d)",
 	      sets);
+	{
+		const struct D3d8CpktWays *cache = ways;
+		int used = 0;
+
+		for (int i = 0; i < D3D8_CPKT_WAYS; ++i)
+			used += cache->w[i].slot != 0;
+		CHECK(used == 3,
+		      "Changing the light colour used %d slots, expected 3",
+		      used);
+	}
 	/*
 	 * a declaration's vertex shader (an odd handle: the characters'
 	 * streams, as the game's), lit as an FVF's: its group's light set keyed
@@ -1658,10 +1901,6 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 
 		d3d8_host_vs(vsh);
 		const int runs1 = g_hc_runs;
-		/*
-		 * (a first sight takes no way used this frame; the tests above
-		 * used four)
-		 */
 		d3d8_cpkt_test_next_frame();
 		(void)d3d8_chars_group(grp, 2, 12, &ways);
 		(void)d3d8_chars_group(grp, 2, 12, &ways);
@@ -1781,8 +2020,10 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 	d3d8_cpkt_hook(&g_hc_fns, 1, 0, 0);
 	d3d8_cpkt_stats(&f0);
 	at = g_nrec;
+	const uint32_t counts[] = { 0, 2, 7 };
+
 	for (int k = 0; k < 3; ++k) {
-		(void)d3d8_chars_group(grp, 2, 12, &ways);
+		(void)d3d8_chars_group(grp, counts[k], 12, &ways);
 		d3d8_host_rs(60, 0x80102030u + 0x00010101u * (uint32_t)k);
 	}
 	d3d8_cpkt_stats(&f1);
@@ -1909,20 +2150,26 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 		 * The recorder's records put back after: the tests below read
 		 * theirs from it.
 		 */
-		const int n = 4000, keep = g_nrec;
+		const int n = 16000, keep = g_nrec;
 		const uint32_t vkeep = g_vused;
+		/* A scheduler pause can exceed the time of the whole loop. */
+#ifdef CLOCK_THREAD_CPUTIME_ID
+		const clockid_t timer = CLOCK_THREAD_CPUTIME_ID;
+#else
+		const clockid_t timer = CLOCK_MONOTONIC;
+#endif
 
 		game_call();
 		(void)d3d8_chars_group(grp, 2, 12, &ways);
-		clock_gettime(CLOCK_MONOTONIC, &a);
+		clock_gettime(timer, &a);
 		for (int k = 0; k < n; ++k)
 			(void)d3d8_chars_group(grp, 2, 12, &ways);
-		clock_gettime(CLOCK_MONOTONIC, &b);
+		clock_gettime(timer, &b);
 		game_call();
 		d3d8_cpkt_set(0);
 		for (int k = 0; k < n; ++k)
 			(void)d3d8_native_group(grp, 2, 12);
-		clock_gettime(CLOCK_MONOTONIC, &c);
+		clock_gettime(timer, &c);
 		d3d8_cpkt_set(1);
 		g_nrec = keep;
 		g_vused = vkeep;
@@ -2071,6 +2318,11 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 		CHECK(f1.hits == f0.hits + 1, "cpkt: slot 20 off again: a hit");
 	}
 	game_call();
+	if (getenv("CPKT_BENCH_MESH"))
+		cpkt_mesh_checks();
+	cpkt_hold_checks(grp);
+	cpkt_cube_checks(grp);
+	cpkt_mesh_checks();
 	d3d8_cpkt_hook(NULL, 0, 0, 0);
 	g_hook_scene_draw = NULL;
 	d3d8_cpkt_ways_free(ways);
@@ -2530,6 +2782,39 @@ static void zone_watch(uint32_t iface, int released)
 	g_watch_released = released;
 }
 
+static void market_lock_checks(uint32_t vb, uint32_t dyn)
+{
+	enum {
+		D_CreateVertexBuffer = 23,
+		B_Release = 2,
+		B_Lock = 11,
+		B_Unlock = 12,
+	};
+	uint32_t tmp;
+
+	d3d8_zgx_market_enable(1);
+	CHECK(!d3d8_zgx_market_locked(vb), "A new buffer is unlocked");
+	call(vb, B_Lock, 4, 0, 0, g_out, 0x10);
+	call(vb, B_Lock, 4, 0, 0, g_out, 0);
+	call(dyn, B_Lock, 4, 0, 0, g_out, 0);
+	CHECK(d3d8_zgx_market_locked(vb) && d3d8_zgx_market_locked(dyn),
+	      "Two vertex buffers can be locked at once");
+	call(vb, B_Unlock, 0);
+	CHECK(d3d8_zgx_market_locked(vb), "The outer read lock remains");
+	call(vb, B_Unlock, 0);
+	CHECK(!d3d8_zgx_market_locked(vb) && d3d8_zgx_market_locked(dyn),
+	      "Only the dynamic buffer is locked");
+	call(g_dev, D_CreateVertexBuffer, 5, 6 * 36, 0x8, 0x152, 0, g_out);
+	tmp = rd32(g_out);
+	call(tmp, B_Lock, 4, 0, 0, g_out, 0x10);
+	call(tmp, B_Release, 0);
+	CHECK(d3d8_zgx_market_locked(dyn),
+	      "Releasing a locked buffer keeps other locks");
+	call(dyn, B_Unlock, 0);
+	CHECK(!d3d8_zgx_market_locked(dyn), "All buffers are unlocked");
+	d3d8_zgx_market_enable(0);
+}
+
 static void zone_checks(void)
 {
 	enum {
@@ -2563,6 +2848,7 @@ static void zone_checks(void)
 	d3d8_water_loading(0);
 	call(g_dev, D_CreateVertexBuffer, 5, 6 * 32, 0x8, 0x112, 0, g_out);
 	oth = rd32(g_out);
+	market_lock_checks(vb, dyn);
 	uint32_t mem = 0;
 	const uint32_t bufs[4] = { vb, dyn, wat, oth };
 
@@ -2894,11 +3180,10 @@ static void z2_checks(void)
 			else
 				d3d8_state_save(sbb);
 		}
-		/*
-		 * The uniforms' versions are counters: each run's sets take new
-		 * ones. What they stand for is compared.
-		 */
+		/* Each run gets fresh counters for the same draw state. */
 		memcpy(pa.u_ver, g_last_draw.u_ver, sizeof(pa.u_ver));
+		pa.u_gen = g_last_draw.u_gen;
+		pa.pipe_gen = g_last_draw.pipe_gen;
 		int same = !memcmp(&pa, &g_last_draw, sizeof(pa));
 
 		same_all &= same;
@@ -3031,6 +3316,75 @@ static int lc_same(const struct GfxDraw *a, const struct GfxDraw *b)
 	return 1;
 }
 
+static void cube_checks(void)
+{
+	uint32_t flat = new_texture(8, 8, NULL);
+
+	CHECK(flat && !d3d8_host_plain_cube(flat), "2D reflection texture");
+	if (flat)
+		call(flat, U_Release, 0);
+	call(g_dev, D_CreateCubeTexture, 6, 8, 1, 0, 21, 1, g_out);
+	uint32_t cube = rd32(g_out);
+
+	CHECK(cube && d3d8_host_plain_cube(cube), "clean reflection cube");
+	CHECK(!d3d8_host_plain_cube(0), "missing reflection texture");
+	if (!cube)
+		return;
+	call(cube, T_LockRect, 5, 0, 0, g_out, 0, 0);
+	call(cube, T_UnlockRect, 2, 0, 0);
+	CHECK(!d3d8_host_plain_cube(cube), "cube pending upload");
+	CHECK(d3d8_world_texture_any(cube) && d3d8_host_plain_cube(cube),
+	      "uploaded reflection cube");
+	call(cube, U_Release, 0);
+}
+
+static void sun_key_checks(void)
+{
+#ifdef FFXI_WII_SUN_CACHE
+	const int rounded = 1;
+#else
+	const int rounded = 0;
+#endif
+	uint32_t sun[26] = { 0 };
+
+	for (unsigned int type = 1; type <= 3; type++) {
+		sun[0] = type;
+		for (unsigned int k = 1; k < 26; k++) {
+			int channel = k <= 3 || (k >= 16 && k <= 18);
+			uint32_t base = fbits(k < 16 ? 1.5f : -0.5f);
+			uint32_t value = base + 1;
+			int reuse = rounded && type == 3 && channel;
+
+			sun[k] = value;
+			CHECK(zgx_light_word(sun, k) ==
+					      (reuse ? base : value) &&
+				      sun[k] == value,
+			      "terrain light type %u field %u", type, k);
+		}
+	}
+	sun[1] = fbits(4.0f) + 1;
+	CHECK(zgx_light_word(sun, 1) == sun[1], "bright sun stays exact");
+	sun[1] = 0x7fc00001u;
+	CHECK(zgx_light_word(sun, 1) == sun[1], "NaN stays exact");
+#if defined(FFXI_WII_SUN_CACHE) && FFXI_WII_SUN_CACHE == 2
+	GfxLight light = {
+		.diffuse = { 1.5001f, 0.5001f, 4.001f, 0.2501f },
+		.dir = { -0.5001f, 0.9999f, -4.001f, -0.2501f },
+		.pos = { 0.5001f, 1.5001f, 0.2501f, 0.1251f },
+		.specular = { 0.5001f, 1.5001f, 0.2501f, 0.1251f },
+	};
+	GfxLight key, expected = light, original = light;
+
+	expected.diffuse[0] = 1.5f;
+	expected.diffuse[1] = 0.5f;
+	expected.dir[0] = -0.5f;
+	expected.dir[1] = 1.0f;
+	cq_sun_key(&key, &light);
+	CHECK(!memcmp(&key, &expected, sizeof(key)), "character sun key");
+	CHECK(!memcmp(&light, &original, sizeof(light)), "source light");
+#endif
+}
+
 static void light_checks(void)
 {
 	enum {
@@ -3049,6 +3403,8 @@ static void light_checks(void)
 	};
 	uint32_t vb;
 
+	cube_checks();
+	sun_key_checks();
 	call(g_dev, D_CreateVertexBuffer, 5, 6 * 36, 0x8, 0x152, 0, g_out);
 	vb = rd32(g_out);
 	call(vb, B_Lock, 4, 0, 0, g_out, 0);
@@ -6142,7 +6498,9 @@ static void pkt_checks(void)
 		hz_draw();
 		l1 = g_hp_last.lgen;
 		uint32_t mw[17] = { 0 };
+		struct D3d8PktFront before, after;
 
+		d3d8_zone4_pkt_stats(&before);
 		mw[0] = fbits(0.5f);
 		d3d8_host_material(mw);
 		hz_draw();
@@ -6155,6 +6513,9 @@ static void pkt_checks(void)
 		hz_draw();
 		ok &= g_hp_last.lgen != l1;
 		okb |= (g_hp_last.lgen != l1) << 4;
+		d3d8_zone4_pkt_stats(&after);
+		CHECK(before.lights_made == after.lights_made,
+		      "Material and ambient changes reuse the light data");
 		if (!ok)
 			printf("  runtime: the lights' generation: %u %u %u (steps %x)\n",
 			       l0, l1, g_hp_last.lgen, (unsigned int)okb);
@@ -8036,11 +8397,51 @@ static void shadow_checks(void)
 	(void)plain;
 }
 
-int main(void)
+static void particle_checks(void)
+{
+	uint32_t world = galloc(64);
+	uint32_t vb = galloc(48);
+	uint32_t want = galloc(96);
+
+	setenv("FFXI_PARTICLE_BATCH", "1", 1);
+	g_nrec = g_vused = 0;
+	rs(137, 0);
+	call(g_dev, D_SetVertexShader, 1, 0x42);
+	for (unsigned int i = 0; i < 16; ++i)
+		wr32(world + 4 * i, fbits(i % 5 ? 0 : 1));
+	for (unsigned int i = 0; i < 2; ++i) {
+		float x = i ? -4.0f : 2.5f;
+
+		wr32(world + 48, fbits(x));
+		call(g_dev, D_SetTransform, 2, 256, world);
+		for (unsigned int j = 0; j < 3; ++j) {
+			uint32_t v = vb + 16 * j;
+			uint32_t dst = want + 48 * i + 16 * j;
+
+			wr32(v, fbits(j + 0.5f));
+			wr32(v + 4, fbits(j * 0.25f));
+			wr32(v + 8, fbits(0.5f));
+			wr32(v + 12, 0xff123400 + i * 3 + j);
+			wr32(dst, fbits(j + 0.5f + x));
+			for (unsigned int k = 4; k < 16; k += 4)
+				wr32(dst + k, rd32(v + k));
+		}
+		call(g_dev, D_DrawPrimitiveUP, 4, 4, 1, vb, 16);
+	}
+	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+	CHECK(g_nrec == 1 && g_rec[0].bytes == 96 &&
+		      !memcmp(g_vpool + g_rec[0].at, GUEST_PTR(want), 96),
+	      "Two particle draws keep their positions and colors in one batch");
+}
+
+int main(int argc, char **argv)
 {
 	int direct = env_int("FFXI_UI_DIRECT", 1),
 	    depth = env_int("FFXI_UI_DEPTH", 0),
 	    batched = env_int("FFXI_UI_BATCH", 1);
+
+	/* The test has no game build ID. Use the site in shadow_checks. */
+	setenv("FFXI_GX_SHADOWSITE", "10033741", 1);
 	if (!gwin_init()) {
 		printf("cannot reserve the guest window\n");
 		return 1;
@@ -8111,6 +8512,10 @@ int main(void)
 	      "the menus' target made at 640x480");
 	printf("wii_d3d8ui_test: FFXI_UI_DIRECT=%d FFXI_UI_DEPTH=%d FFXI_UI_BATCH=%d\n",
 	       direct, depth, batched);
+	if (argc == 2 && !strcmp(argv[1], "particles")) {
+		particle_checks();
+		return g_fails != 0;
+	}
 	ub_checks(batched);
 	ub_menus(batched, direct);
 	shadow_checks();

@@ -3,20 +3,22 @@
 //! to data7.cab, beside FINAL_FANTASY_XI.msi) and the PlayOnline Viewer's in one inside its .msi.
 //!
 //! Each cabinet holds folders, each a stream of data blocks that its files are slices of. Supported:
-//! stored and MSZIP folders (MSZIP: each block a deflate stream, "CK" first, whose matches may reach
-//! back into the blocks before it). LZX and Quantum folders are an error, as are files that go on
-//! into another cabinet; the game's cabinets have neither.
+//! stored, MSZIP and LZX folders (MSZIP: each block a deflate stream, "CK" first, whose matches may
+//! reach back into the blocks before it; LZX: lzx.rs). Quantum folders are an error, as are files
+//! that go on into another cabinet; the game's cabinets have neither.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 
+use super::lzx::Lzx;
 use md5::{Digest, Md5};
 use miniz_oxide::inflate::core::{decompress, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
 
 const TYPE_STORED: u16 = 0;
 const TYPE_MSZIP: u16 = 1;
+const TYPE_LZX: u16 = 3;
 const FLAG_PREV: u16 = 0x1;
 const FLAG_NEXT: u16 = 0x2;
 const FLAG_RESERVE: u16 = 0x4;
@@ -178,9 +180,10 @@ pub fn extract(
         if out.iter().all(|o| o.path.is_none()) {
             continue; // nothing wanted from it: its blocks are skipped with the next folder's
         }
-        if !matches!(folder.kind & 0xf, TYPE_STORED | TYPE_MSZIP) {
-            return Err(format!("a folder compressed with type {} (only stored and MSZIP are supported)", folder.kind & 0xf));
+        if !matches!(folder.kind & 0xf, TYPE_STORED | TYPE_MSZIP | TYPE_LZX) {
+            return Err(format!("a folder compressed with type {} (only stored, MSZIP and LZX are supported)", folder.kind & 0xf));
         }
+        let mut lzx = if folder.kind & 0xf == TYPE_LZX { Some(Lzx::new((folder.kind >> 8 & 0x1f) as u32)?) } else { None };
         r.skip_to(folder.start as u64)?;
         let mut at = 0u64; // in the folder's unpacked stream
         let mut next = 0usize; // the first file not yet finished
@@ -199,6 +202,10 @@ pub fn extract(
                 for (i, b) in block.iter().enumerate() {
                     window[(wpos + i) & (WINDOW - 1)] = *b;
                 }
+            } else if let Some(lzx) = &mut lzx {
+                // every block but a folder's last is 32 KB, so none wraps
+                let to = window.get_mut(wpos..wpos + unpacked).ok_or("an LZX block of an odd size")?;
+                lzx.frame(&block, to)?;
             } else {
                 inflate_block(&block, &mut window, wpos, unpacked)?;
             }

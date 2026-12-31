@@ -517,6 +517,29 @@ static void sh_closesocket(Guest *g)
 	RET(0, 1);
 }
 
+/*
+ * The zone's UDP port. The game takes the first free port from a fixed one up,
+ * and binds again at each zone change. Servers know a player by address and
+ * port, so two games that change zone together must not swap ports: both would
+ * be ignored. A game keeps the port it got first. When the port it asks for is
+ * taken, the system picks one no other game had.
+ */
+static int bind_udp(host_sock h, struct sockaddr_in *a)
+{
+	static uint16_t mine; /* in network order */
+	uint16_t try[] = { mine, a->sin_port, 0 };
+	socklen_t len = sizeof(*a);
+	int r = -1;
+
+	for (int i = mine ? 0 : 1; r && i < 3; ++i) {
+		a->sin_port = try[i];
+		r = bind(h, (struct sockaddr *)a, sizeof(*a));
+	}
+	if (!r && !getsockname(h, (struct sockaddr *)a, &len))
+		mine = a->sin_port;
+	return r;
+}
+
 static void sh_bind(Guest *g)
 {
 	Sock *s = sock(ARG(0));
@@ -527,7 +550,9 @@ static void sh_bind(Guest *g)
 		gt_set_error(WSAEFAULT);
 		RET(GUEST_SOCKET_ERROR, 3);
 	}
-	if (bind(s->h, (struct sockaddr *)&a, sizeof a) != 0) {
+	if (PLAT_MANY_GAMES && s->type == SOCK_DGRAM && a.sin_port ?
+		    bind_udp(s->h, &a) :
+		    bind(s->h, (struct sockaddr *)&a, sizeof(a))) {
 		fail();
 		RET(GUEST_SOCKET_ERROR, 3);
 	}

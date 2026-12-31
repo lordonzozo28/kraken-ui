@@ -91,6 +91,8 @@ void xi_ls_parse(struct XiLSettings *s, const char *text)
 			s->wide = !strcmp(val, "4:3")  ? XI_LW_43 :
 				  !strcmp(val, "16:9") ? XI_LW_169 :
 							 XI_LW_FOLLOW;
+		else if (!strcmp(key, "fps_counter"))
+			s->fps = is_on(val);
 		else if (!strcmp(key, "game")) {
 			if (val[0])
 				set(s->game, sizeof(s->game), val);
@@ -121,6 +123,7 @@ size_t xi_ls_write(const struct XiLSettings *s, char *out, size_t cap)
 		PUT("password=%s\n", s->pass);
 	PUT("widescreen=%s\n",
 	    wide[s->wide >= 0 && s->wide <= 2 ? s->wide : 0]);
+	PUT("fps_counter=%d\n", s->fps ? 1 : 0);
 	PUT("game=%s\n", s->game);
 	if (s->data_dir[0])
 		PUT("data_dir=%s\n", s->data_dir);
@@ -170,7 +173,7 @@ int xi_ls_args(const struct XiLSettings *s, const char *reg_final,
 	char data[XI_L_PATH];
 
 	xi_ls_data_dir(s, data, sizeof(data));
-	const char *want[14];
+	const char *want[15];
 	int k = 0;
 
 	want[k++] = "--game";
@@ -196,6 +199,8 @@ int xi_ls_args(const struct XiLSettings *s, const char *reg_final,
 	if (s->wide == XI_LW_43 || s->wide == XI_LW_169)
 		want[k++] = s->wide == XI_LW_43 ? "FFXI_WII_WIDESCREEN=0" :
 						  "FFXI_WII_WIDESCREEN=1";
+	if (s->fps)
+		want[k++] = "FFXI_FPS=1";
 	if (k > max)
 		return -1;
 	size_t at = 0;
@@ -216,11 +221,23 @@ int xi_l_own_arg(const char *a)
 {
 	return !strncmp(a, "FFXI_WII_LAUNCHER=", 18) ||
 	       !strncmp(a, "FFXI_WII_UPDATE", 15) ||
-	       !strncmp(a, "FFXI_WII_GAME_DOL=", 18);
+	       !strncmp(a, "FFXI_WII_GAME_DOL=", 18) ||
+	       !strcmp(a, XI_L_USB_MISSING);
+}
+
+int xi_l_usb_missing(int argc, char *const *argv)
+{
+	for (int i = 0; i < argc; ++i)
+		if (argv[i] && !strcmp(argv[i], XI_L_USB_MISSING))
+			return 1;
+	return 0;
 }
 
 int xi_l_menu_wanted(int argc, char *const *argv)
 {
+	/* With no menu the launcher and the game would start each other. */
+	if (xi_l_usb_missing(argc, argv))
+		return 1;
 	for (int i = 0; i < argc; ++i)
 		if (argv[i] && !strcmp(argv[i], "FFXI_WII_LAUNCHER=0"))
 			return 0;
@@ -379,7 +396,7 @@ uint32_t xi_l_buttons(uint32_t w, int classic, float lang, float lmag)
 	for (size_t i = 0; i < ARRAY_SIZE(map); ++i)
 		if (w & map[i].bit)
 			out |= map[i].to;
-	if (classic && lmag > 0.5f) {
+	if (lmag > 0.5f) {
 		float a = lang < 0 ? lang + 360.0f : lang;
 
 		out |= a >= 315.0f || a < 45.0f ? XI_LI_UP :
@@ -425,6 +442,8 @@ static const char *const g_labels[XI_LR_COUNT] = {
 	"Password",
 	"Remember password",
 	"Widescreen",
+	"FPS counter",
+	"Game is on",
 	"Game folder",
 	"Check for updates",
 	"Exit to the loader",
@@ -470,6 +489,15 @@ void xi_l_row_value(const struct XiLauncher *l, int row, char *out, size_t cap)
 		break;
 	case XI_LR_WIDE:
 		set(out, cap, wide[s->wide >= 0 && s->wide <= 2 ? s->wide : 0]);
+		break;
+	case XI_LR_FPS:
+		set(out, cap, s->fps ? "On" : "Off");
+		break;
+	case XI_LR_PLACE:
+		set(out, cap,
+		    !xi_ls_on_usb(s) ? "SD card" :
+		    l->have_usb	     ? "USB drive" :
+				       "USB drive (not found)");
 		break;
 	case XI_LR_GAME:
 		set(out, cap, s->game);
@@ -537,6 +565,11 @@ int xi_l_key_hit(int px, int py)
 		return XI_LK_ROWS * XI_LK_COLS +
 		       (px - XI_LK_X) / (XI_LK_COLS * XI_LK_W / XI_LK_SPECIALS);
 	return -1;
+}
+
+int xi_ls_on_usb(const struct XiLSettings *s)
+{
+	return !strncmp(s->game, "usb:/", 5);
 }
 
 void xi_l_init(struct XiLauncher *l, const struct XiLSettings *s, int have_usb,
@@ -618,23 +651,19 @@ static void change(struct XiLauncher *l, int row, int step)
 	case XI_LR_WIDE:
 		s->wide = (s->wide + 3 + step) % 3;
 		break;
-	case XI_LR_GAME: {
+	case XI_LR_FPS:
+		s->fps = !s->fps;
+		break;
+	case XI_LR_PLACE: {
+		/* The same folder on the other device. */
+		const char *to = xi_ls_on_usb(s) ? "sd:" : "usb:";
+		const char *rest = strstr(s->game, ":/");
 		char was[XI_L_PATH];
 
-		set(was, sizeof(was), s->game);
-		const char *to, *rest;
-
-		if (!strncmp(was, "sd:/", 4) && l->have_usb) {
-			to = "usb:/";
-			rest = was + 4;
-		} else if (!strncmp(was, "usb:/", 5)) {
-			to = "sd:/";
-			rest = was + 5;
-		} else
-			return;
+		set(was, sizeof(was), rest ? rest + 1 : XI_L_GAME_SD + 3);
 		set(s->game, sizeof(s->game), to);
-		copy(s->game + strlen(to), sizeof(s->game) - strlen(to), rest,
-		     strlen(rest));
+		copy(s->game + strlen(to), sizeof(s->game) - strlen(to), was,
+		     strlen(was));
 		break;
 	}
 	default:

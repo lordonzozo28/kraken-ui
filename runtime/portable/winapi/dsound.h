@@ -9,6 +9,13 @@ void dsound_init(void);
 /* Builds the COM vtables in guest memory (once the guest heap is up). */
 void dsound_setup(void);
 
+/*
+ * Silences this program, for a game that shares a window with others and is
+ * not the active one (host/wall). Addon sounds check dsound_muted.
+ */
+void dsound_mute(int on);
+int dsound_muted(void);
+
 /* What the game has done with DirectSound, for the log: plain counters, updated where it happens. */
 typedef struct DsStats {
 	unsigned made, failed, live, peak_live, dups;

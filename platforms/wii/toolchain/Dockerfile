@@ -3,7 +3,9 @@
 # snapshot, and devkitPPC r50 (GCC 16.1.0) with libogc 3.1.0, installed by
 # tools/setup_wii_toolchain.py, which checks every file against the lock.
 #
-#   docker build -t xi-wii -f platforms/wii/toolchain/Dockerfile .
+#   tar -c platforms/wii/toolchain tools/wii_lock.py \
+#       tools/setup_wii_toolchain.py |
+#       docker build -t xi-wii -f platforms/wii/toolchain/Dockerfile -
 #   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src xi-wii \
 #       python3 tools/build_wii.py toolchain-check
 #   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src xi-wii \
@@ -16,8 +18,9 @@
 #   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src \
 #       -v "$(readlink -f generated)":"$(readlink -f generated)" \
 #       xi-wii python3 tools/build_wii.py host
-# The build context is the checkout. Dockerfile.dockerignore lets only the
-# lock and two tools into it.
+# The tar holds all the build needs. With the checkout as the context, only
+# BuildKit reads Dockerfile.dockerignore. The older builder sends every file,
+# the game's too.
 FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 ENV DEBIAN_FRONTEND=noninteractive
 # The lock's apt snapshot and groups: wii (python3, git, cc, pefile,

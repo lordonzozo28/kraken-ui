@@ -1,6 +1,7 @@
 {
   "name": "itemrows",
   "title": "Item list rows",
+  "description": "More rows in the game's item lists.",
   "version": "1.0",
   "platforms": ["*"],
   "needs": {

@@ -2,7 +2,8 @@
  * The addon host's own commands, added to the commands service
  * (svc/cmd.h):
  *
- *   - "//addon" and "/addon": load, unload, reload, list, prof.
+ *   - "//addon" and "/addon": load, unload, reload, list, settings, prof.
+ *     Native mods (svc/mods.h) load and unload the same way.
  *   - Windower's "//lua": load, unload, reload, list, command.
  *   - Ashita's "/load", "/unload" and "/reload".
  *   - Windower's "//config" FrameRateDivisor.
@@ -14,6 +15,7 @@
 
 #include "host.h"
 #include "plat.h"
+#include "../svc/mods.h"
 
 #define CHAT_MODE 207
 
@@ -57,6 +59,46 @@ static void addon_list(void)
 	}
 }
 
+static void mod_list(void)
+{
+	chatf("mods:");
+	for (int i = 0; i < xi_nmods; ++i)
+		if (xi_mods[i].setup)
+			chatf("  %s%s", xi_mods[i].name,
+			      mods_state(i) == MOD_ON	  ? " (on)" :
+			      mods_state(i) == MOD_FAILED ? " (failed)" :
+							    "");
+}
+
+static void toggle_window(const char *name)
+{
+	int i = mods_find(name);
+
+	if (i < 0)
+		chatf("addon: no mod %s", name);
+	else if (mods_state(i) != MOD_ON)
+		chatf("addon: %s is off", name);
+	else if (!mods_has_settings(i))
+		chatf("addon: %s has no settings", name);
+	else
+		mods_show_settings(i, !mods_settings_shown(i));
+}
+
+/*
+ * Turns a mod on or off. 0 if name is not one. A mod comes before an addon
+ * of the same name, unless the addon is the one loaded.
+ */
+static int mod_switch(const char *name, int on)
+{
+	int i = mods_find(name);
+
+	if (i < 0 || (!on && mods_state(i) != MOD_ON && xi_addon_find(name)))
+		return 0;
+	mods_want(i, on);
+	chatf("addon: %s %s", name, on ? "on" : "off");
+	return 1;
+}
+
 static void unload_or_say(const char *name)
 {
 	Addon *a = xi_addon_find(name);
@@ -91,6 +133,8 @@ static int addon_command(char w[][256], int n, int kind_hint)
 			chatf("usage: addon load <name> [xi|ashita|windower]");
 			return 1;
 		}
+		if (kind_hint < 0 && n == 3 && mod_switch(w[2], 1))
+			return 1;
 		if (kind_hint >= 0 && n <= 3 && !xi_addon_load(w[2], kind_hint))
 			return 1;
 		if (kind_hint < 0 || n > 3)
@@ -100,7 +144,7 @@ static int addon_command(char w[][256], int n, int kind_hint)
 	if (!strcasecmp(op, "unload") || !strcasecmp(op, "u")) {
 		if (n < 3)
 			chatf("usage: addon unload <name>");
-		else
+		else if (kind_hint >= 0 || !mod_switch(w[2], 0))
 			unload_or_say(w[2]);
 		return 1;
 	}
@@ -118,13 +162,21 @@ static int addon_command(char w[][256], int n, int kind_hint)
 	}
 	if (!strcasecmp(op, "list") || !strcasecmp(op, "l")) {
 		addon_list();
+		mod_list();
+		return 1;
+	}
+	if (!strcasecmp(op, "settings")) {
+		if (n < 3)
+			chatf("usage: addon settings <mod>");
+		else
+			toggle_window(w[2]);
 		return 1;
 	}
 	if (!strcasecmp(op, "prof")) {
 		xi_prof_command(w, n);
 		return 1;
 	}
-	chatf("addon: load, unload, reload, list, prof");
+	chatf("addon: load, unload, reload, list, settings, prof");
 	return 1;
 }
 

@@ -64,7 +64,7 @@
 static const char INVENTORY[16] = "menu    inventor";
 static const char STORAGE[16] = "menu    bank    ";
 
-/* The rows set on Config > Interface: 10 (the game's) to 30. */
+/* The rows the player picked: 10 (the game's) to 30. */
 static int list_rows(void)
 {
 	int rows = config_get_int("itemrows", "rows", GAME_ROWS);
@@ -480,17 +480,14 @@ static void wrap_jump(Guest *g)
 }
 
 static const struct config_row ROWS_ROW = {
-	"Interface",
-	"Menus: Item Lists",
-	"Rows",
-	"itemrows",
-	"rows",
-	5,
-	{ "10", "15", "20", "25", "30" },
-	{ 10, 15, 20, 25, 30 },
-	GAME_ROWS,
-	"Rows in the Items list and the Mog House's lists, from the next open.",
-	NULL
+	.label = "Rows",
+	.section = "itemrows",
+	.key = "rows",
+	.nopt = 5,
+	.opt = { "10", "15", "20", "25", "30" },
+	.val = { 10, 15, 20, 25, 30 },
+	.dflt = GAME_ROWS,
+	.help = "The Items list and the Mog House's, from the next open.",
 };
 
 int mod_itemrows(void)

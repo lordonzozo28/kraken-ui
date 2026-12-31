@@ -47,22 +47,22 @@ int main(void)
 	swap_slots_init(&s, GROUPS, g_live, g_bits);
 	uint32_t first = 0;
 
-	check(take(&s, 2, &first) == 2 && first == 0 && s.used == 16 &&
-		      s.free_groups == GROUPS - 2,
+	check(take(&s, 2, &first) == 2 && first == 0 &&
+		      s.used == 2 * SWAP_GROUP && s.free_groups == GROUPS - 2,
 	      "two groups from the start");
 	check(take(&s, 1, &first) == 1 && first == 2,
 	      "the next one after them");
 	/*
-	 * a slot of group 0 freed: the group is still taken; all eight: free
+	 * a slot of group 0 freed: the group is still taken; all of them: free
 	 * again, but the cursor goes on first
 	 */
 	swap_slot_free(&s, 3);
-	check(s.free_groups == GROUPS - 3 && s.used == 23,
+	check(s.free_groups == GROUPS - 3 && s.used == 3 * SWAP_GROUP - 1,
 	      "one slot freed: its group still taken");
 	for (uint32_t k = 0; k < SWAP_GROUP; ++k)
 		swap_slot_free(&s, k);
-	check(s.free_groups == GROUPS - 2 && s.used == 16,
-	      "all eight freed (one twice): the group is free");
+	check(s.free_groups == GROUPS - 2 && s.used == 2 * SWAP_GROUP,
+	      "all freed (one twice): the group is free");
 	check(take(&s, 1, &first) == 1 && first == 3,
 	      "the cursor goes on, not back");
 	/*

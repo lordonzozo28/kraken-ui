@@ -57,6 +57,7 @@
 #define WM_KEYDOWN 0x0100
 #define WM_KEYUP 0x0101
 #define WM_CHAR 0x0102
+#define WM_IME_COMPOSITION 0x010F
 #define WM_SYSKEYDOWN 0x0104
 #define WM_SYSKEYUP 0x0105
 #define WM_SYSCOMMAND 0x0112
@@ -420,12 +421,73 @@ static Wnd *wnd_of_sdl(SDL_WindowID id)
 	return NULL;
 }
 
+const struct user32_remote *user32_remote;
+static int g_remote; /* user32_remote->on(), as of the last pump */
+
+/* The window the remote stands in for: the one shown first. */
+static SDL_Window *remote_window(void)
+{
+	for (int i = 0; i < MAX_WINDOWS; ++i)
+		if (g_wnds[i].used && g_wnds[i].visible && g_wnds[i].sdl)
+			return g_wnds[i].sdl;
+	return NULL;
+}
+
+uint32_t user32_mouse(float *x, float *y)
+{
+	SDL_Window *win = g_remote ? remote_window() : NULL;
+	float rx = 0, ry = 0;
+	uint32_t buttons;
+
+	if (!win)
+		return SDL_GetMouseState(x, y);
+	buttons = user32_remote->mouse(win, &rx, &ry);
+	if (x)
+		*x = rx;
+	if (y)
+		*y = ry;
+	return buttons;
+}
+
+void user32_global_mouse(float *x, float *y)
+{
+	SDL_Window *win = g_remote ? remote_window() : NULL;
+	int wx = 0, wy = 0;
+
+	if (!win) {
+		SDL_GetGlobalMouseState(x, y);
+		return;
+	}
+	user32_remote->mouse(win, x, y);
+	SDL_GetWindowPosition(win, &wx, &wy);
+	*x += (float)wx, *y += (float)wy;
+}
+
+const bool *user32_keys(int *n)
+{
+	return g_remote ? user32_remote->keys(n) : SDL_GetKeyboardState(n);
+}
+
 static SDL_Window *g_adopt;
 
 void user32_adopt_window(void *sdl_window)
 {
 	g_adopt = sdl_window;
 }
+
+#ifdef XI_DUMP_TOOLS
+int user32_hidden(void)
+{
+	static int hidden = -1;
+
+	if (hidden < 0) {
+		const char *e = getenv("FFXI_HIDDEN");
+
+		hidden = e && e[0] && e[0] != '0';
+	}
+	return hidden;
+}
+#endif
 
 static void sdl_up(void)
 {
@@ -437,6 +499,9 @@ static void sdl_up(void)
 		SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
 	/* a held key repeats, as on Windows, not macOS's accent menu (the game's text input is always on) */
 	SDL_SetHint(SDL_HINT_MAC_PRESS_AND_HOLD, "0");
+	/* the game draws the text being composed (ime_compose) */
+	if (user32_sjis_hook)
+		SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition");
 	if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD))
 		rt_log("[recomp] SDL_Init: %s\n", SDL_GetError());
 	g_sdl_up = 1;
@@ -992,6 +1057,118 @@ static uint16_t scan_of_vk(uint32_t vk)
 int (*user32_event_hook)(const void *sdl_event, int window_w, int window_h);
 int (*user32_key_filter)(int scancode, int down);
 int (*user32_game_event_hook)(const void *sdl_event);
+size_t (*user32_sjis_hook)(const char *utf8, char *out, size_t cap);
+size_t (*user32_unconfirmed_hook)(char *out, size_t cap);
+
+/*
+ * The input method the Japanese game sees. SDL's composition events and typed
+ * text become WM_IME_COMPOSITION, and the game reads the text with
+ * ImmGetCompositionStringA. Its buffers there are 256 and 450 bytes.
+ */
+enum {
+	GCS_COMPSTR = 0x0008,
+	GCS_COMPATTR = 0x0010,
+	GCS_CURSORPOS = 0x0080,
+	GCS_RESULTSTR = 0x0800,
+	IME_COMP_MAX = 240,
+	IME_RESULT_MAX = 450,
+	IME_ATTR_TARGET = 1, /* the clause being converted */
+};
+
+static struct {
+	char comp[IME_COMP_MAX], result[IME_RESULT_MAX];
+	uint32_t ncomp, nresult;
+	uint32_t cursor, target_end; /* the clause: cursor to target_end */
+} g_ime;
+
+#ifdef USER32_TEXT_INPUT
+void user32_text_input(uint32_t hwnd, int on)
+{
+	SDL_Window *win = (SDL_Window *)user32_sdl_window(hwnd);
+	int h;
+
+	if (!win || !on == !SDL_TextInputActive(win))
+		return;
+	memset(&g_ime, 0, sizeof(g_ime));
+	if (!on) {
+		SDL_StopTextInput(win);
+		return;
+	}
+	/* the candidates go by the chat line, at the foot of the window */
+	if (SDL_GetWindowSize(win, NULL, &h)) {
+		SDL_Rect line = { 16, h - 40, 320, 24 };
+
+		SDL_SetTextInputArea(win, &line, 0);
+	}
+	SDL_StartTextInput(win);
+}
+
+/*
+ * SDL's text input is off while no line is open (host64.c), so that the input
+ * method leaves the movement keys alone. The game still gets the letters.
+ */
+static void key_char(Wnd *w, const SDL_KeyboardEvent *e)
+{
+	SDL_Keycode k;
+
+	if (!user32_sjis_hook || SDL_TextInputActive(w->sdl) ||
+	    (e->mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)))
+		return;
+	k = SDL_GetKeyFromScancode(e->scancode, e->mod, false);
+	if (k >= 0x20 && k < 0x7F)
+		post(w->tid, w->hwnd, WM_CHAR, k, 1);
+}
+#endif
+
+/* Where character n of utf8 falls in g_ime.comp; the end for n < 0. */
+static uint32_t ime_offset(const char *utf8, int n)
+{
+	char head[IME_COMP_MAX * 3], sjis[IME_COMP_MAX];
+	size_t at = 0;
+
+	if (n < 0)
+		return g_ime.ncomp;
+	while (utf8[at] && at < sizeof(head) - 1) {
+		if ((utf8[at] & 0xC0) != 0x80 && n-- == 0)
+			break;
+		head[at] = utf8[at];
+		++at;
+	}
+	head[at] = 0;
+	return (uint32_t)user32_sjis_hook(head, sjis, sizeof(sjis));
+}
+
+static void ime_compose(Wnd *w, const SDL_TextEditingEvent *e)
+{
+	uint32_t had = g_ime.ncomp;
+	int end = e->length > 0 ? e->start + e->length : e->start;
+
+	g_ime.ncomp = (uint32_t)user32_sjis_hook(e->text, g_ime.comp,
+						 sizeof(g_ime.comp));
+	g_ime.cursor = ime_offset(e->text, e->start);
+	g_ime.target_end = ime_offset(e->text, end);
+	if (had || g_ime.ncomp)
+		post(w->tid, w->hwnd, WM_IME_COMPOSITION, 0, GCS_COMPSTR);
+}
+
+/* Typed text beyond ASCII. The game may not have read the last yet. */
+static void ime_commit(Wnd *w, const char *utf8)
+{
+	g_ime.ncomp = 0;
+	g_ime.nresult += (uint32_t)user32_sjis_hook(
+		utf8, g_ime.result + g_ime.nresult,
+		sizeof(g_ime.result) - g_ime.nresult);
+	post(w->tid, w->hwnd, WM_IME_COMPOSITION, 0, GCS_RESULTSTR);
+}
+
+static int is_ascii(const char *s)
+{
+	for (; *s; ++s)
+		if ((unsigned char)*s >= 0x80)
+			return 0;
+	return 1;
+}
+
 void (*user32_background_hook)(void);
 void (*user32_pump_hook)(void);
 int (*user32_overlay_pointer)(void);
@@ -1124,6 +1301,37 @@ static void menu_keys(int clear)
 static SDL_MouseButtonFlags g_overlay_buttons;
 
 static void cursor_overlay(int on);
+static void cursor_apply(void);
+static void apply_frame(Wnd *w);
+
+/* The windows go away while the remote shows the game, and come back after. */
+static void remote_pump(void)
+{
+	int on = user32_remote->on();
+	SDL_Window *win;
+
+	if (on != g_remote) {
+		g_remote = on;
+		for (int i = 0; i < MAX_WINDOWS; ++i) {
+			Wnd *w = &g_wnds[i];
+
+			if (!w->used || !w->visible || !w->sdl)
+				continue;
+			if (on) {
+				SDL_SetWindowFullscreen(w->sdl, false);
+				SDL_HideWindow(w->sdl);
+			} else {
+				apply_frame(w);
+				SDL_ShowWindow(w->sdl);
+				SDL_StartTextInput(w->sdl);
+			}
+		}
+		cursor_apply();
+	}
+	win = on ? remote_window() : NULL;
+	if (win)
+		user32_remote->pump(win);
+}
 
 static uint64_t g_last_pump_ns;
 
@@ -1151,6 +1359,8 @@ static void pump(int force)
 		cursor_overlay(user32_overlay_pointer());
 	if (user32_side_pump)
 		user32_side_pump();
+	if (user32_remote)
+		remote_pump();
 	SDL_Event e;
 	while (SDL_PollEvent(&e)) {
 		if (user32_side_event && user32_side_event(&e))
@@ -1203,7 +1413,7 @@ static void pump(int force)
 		if (e.type == SDL_EVENT_MOUSE_BUTTON_UP &&
 		    (g_overlay_buttons & SDL_BUTTON_MASK(e.button.button))) {
 			g_overlay_buttons &= ~SDL_BUTTON_MASK(e.button.button);
-			g_mouse_held = SDL_GetMouseState(NULL, NULL) != 0;
+			g_mouse_held = user32_mouse(NULL, NULL) != 0;
 			continue;
 		}
 		if (box_event(&e))
@@ -1240,12 +1450,28 @@ static void pump(int force)
 					(down ? WM_SYSKEYDOWN : WM_SYSKEYUP) :
 					(down ? WM_KEYDOWN : WM_KEYUP);
 			post(w->tid, w->hwnd, msg, vk, lp);
+#ifdef USER32_TEXT_INPUT
+			if (down)
+				key_char(w, &e.key);
+#endif
 			break;
 		}
+		case SDL_EVENT_TEXT_EDITING:
+			w = wnd_of_sdl(e.edit.windowID);
+			if (w && user32_sjis_hook)
+				ime_compose(w, &e.edit);
+			break;
 		case SDL_EVENT_TEXT_INPUT: {
 			w = wnd_of_sdl(e.text.windowID);
 			if (!w)
 				break;
+			if (user32_sjis_hook) {
+				g_ime.ncomp = 0;
+				if (!is_ascii(e.text.text)) {
+					ime_commit(w, e.text.text);
+					break;
+				}
+			}
 			/* UTF-8 -> code page 1252 characters, one WM_CHAR each */
 			for (const unsigned char *p =
 				     (const unsigned char *)e.text.text;
@@ -1312,9 +1538,9 @@ static void pump(int force)
 			ui_unsqueeze(w, &bx, &by);
 			uint32_t lp = ((uint32_t)(uint16_t)by << 16) |
 				      (uint16_t)bx;
-			g_mouse_held = SDL_GetMouseState(NULL, NULL) != 0;
+			g_mouse_held = user32_mouse(NULL, NULL) != 0;
 			post(w->tid, w->hwnd, msg,
-			     mouse_keys(SDL_GetMouseState(NULL, NULL) &
+			     mouse_keys(user32_mouse(NULL, NULL) &
 					~g_overlay_buttons),
 			     lp);
 			break;
@@ -1464,7 +1690,8 @@ static void apply_frame(Wnd *w)
 	(void)w; /* Windows: the window is made borderless when created, and placed where the game puts it */
 	return;
 #else
-	if (!w->sdl)
+	/* full screen would show it */
+	if (!w->sdl || g_remote)
 		return;
 	int popup = (w->style & 0x80000000u) &&
 		    (w->style & 0x00C00000u) !=
@@ -1506,6 +1733,14 @@ void user32_set_window(uint32_t hwnd, int mode, int width, int height)
 		return;
 	uint32_t dw = 0, dh = 0, hz;
 	user32_desktop_mode(&dw, &dh, &hz);
+#ifdef SDL_PLATFORM_IOS
+	/*
+	 * iOS gives the desktop in portrait, whatever way the app is turned.
+	 * The window fills the screen, so the size asked is the desktop's.
+	 */
+	if (mode == 3)
+		dw = (uint32_t)width, dh = (uint32_t)height;
+#endif
 	w->style =
 		(w->style & 0x10000000u) |
 		(mode == 1 ? 0x00CF0000u : 0x80000000u); /* WS_VISIBLE kept */
@@ -1685,7 +1920,7 @@ static int show_window(Wnd *w, int show)
 		if (test_hidden < 0)
 			test_hidden = getenv("FFXI_TEST_HIDDEN") &&
 				      getenv("FFXI_TEST_HIDDEN")[0] == '1';
-		if (w->sdl && !test_hidden) {
+		if (w->sdl && !test_hidden && !user32_hidden() && !g_remote) {
 			SDL_ShowWindow(w->sdl);
 			SDL_RaiseWindow(w->sdl);
 			/* behind another app: no focus event until clicked */
@@ -1778,7 +2013,7 @@ static void sh_GetCursorPos(Guest *g)
 {
 	float x = 0, y = 0;
 	if (g_sdl_up)
-		SDL_GetGlobalMouseState(&x, &y);
+		user32_global_mouse(&x, &y);
 	Wnd *w = wnd(g_focus);
 	if (w && w->sdl && g_view_w > 0) {
 		/* the window's units, from where SDL has it, to the client's pixels through the view */
@@ -1904,8 +2139,12 @@ static void cursor_apply(void)
 {
 	if (!g_sdl_up)
 		return;
-	if (g_cursor_overlay || (g_cursor_count >= 0 && g_cursor &&
-				 !(g_cursor_claimed && g_app_focused)))
+	int shown = g_cursor_overlay || (g_cursor_count >= 0 && g_cursor &&
+					 !(g_cursor_claimed && g_app_focused));
+
+	if (g_remote)
+		user32_remote->cursor(shown);
+	else if (shown)
 		SDL_ShowCursor();
 	else
 		SDL_HideCursor();
@@ -2435,8 +2674,14 @@ static void sh_SetCursorPos(Guest *g)
 			x = (float)wx + lx, y = (float)wy + ly;
 		}
 	}
-	if (g_sdl_up)
+	if (g_remote && w && w->sdl) {
+		int wx = 0, wy = 0;
+
+		SDL_GetWindowPosition(w->sdl, &wx, &wy);
+		user32_remote->warp(w->sdl, x - (float)wx, y - (float)wy);
+	} else if (g_sdl_up) {
 		SDL_WarpMouseGlobal(x, y);
+	}
 	RET(1, 2);
 }
 
@@ -2774,7 +3019,11 @@ static void sh_DrawTextW(Guest *g)
 	draw_text(g, 1);
 }
 
-/* --- IMM32: the US client with no IME: a context that is never open ----------------------------------------- */
+/*
+ * --- IMM32: open while the player composes Japanese text (g_ime) ---
+ *
+ * In English nothing is ever composed, so it is never open.
+ */
 static void sh_ImmGetContext(Guest *g)
 {
 	RET(0x00070001u, 1);
@@ -2785,7 +3034,7 @@ static void sh_ImmReleaseContext(Guest *g)
 }
 static void sh_ImmGetOpenStatus(Guest *g)
 {
-	RET(0, 1);
+	RET(g_ime.ncomp != 0, 1);
 }
 static void sh_ImmSetOpenStatus(Guest *g)
 {
@@ -2815,7 +3064,50 @@ static void sh_ImmGetCandidateListCountA(Guest *g)
 }
 static void sh_ImmGetCompositionStringA(Guest *g)
 {
-	RET(0, 4);
+	uint32_t what = ARG(1), buf = ARG(2), cap = ARG(3), n = 0;
+	char attr[IME_COMP_MAX], result[IME_RESULT_MAX];
+	const char *from = NULL;
+
+	switch (what) {
+	case GCS_CURSORPOS:
+		n = g_ime.cursor < g_ime.ncomp ? g_ime.cursor : g_ime.ncomp;
+		RET(n, 4);
+		return;
+	case GCS_COMPSTR:
+		from = g_ime.comp;
+		n = g_ime.ncomp;
+		break;
+	case GCS_COMPATTR:
+		n = g_ime.ncomp;
+		for (uint32_t i = 0; i < n; ++i)
+			attr[i] = i >= g_ime.cursor && i < g_ime.target_end ?
+					  IME_ATTR_TARGET :
+					  0;
+		from = attr;
+		break;
+	case GCS_RESULTSTR:
+		if (!g_ime.nresult)
+			break;
+		if (user32_unconfirmed_hook)
+			n = (uint32_t)user32_unconfirmed_hook(result,
+							      sizeof(result));
+		if (n + g_ime.nresult >= sizeof(result))
+			n = 0;
+		memcpy(result + n, g_ime.result, g_ime.nresult);
+		n += g_ime.nresult;
+		from = result;
+		break;
+	default:
+		break;
+	}
+	if (cap && buf && from) {
+		if (n > cap)
+			n = cap;
+		memcpy(GUEST_PTR(buf), from, n);
+		if (what == GCS_RESULTSTR)
+			g_ime.nresult = 0;
+	}
+	RET(n, 4);
 }
 static void sh_ImmSetCompositionStringA(Guest *g)
 {
@@ -2836,8 +3128,9 @@ static void sh_ImmGetVirtualKey(Guest *g)
 
 static void sh_ImmGetConversionStatus(Guest *g)
 {
+	/* composing: IME_CMODE_NATIVE | IME_CMODE_FULLSHAPE, as for hiragana */
 	if (ARG(1))
-		wr32(ARG(1), 0);
+		wr32(ARG(1), g_ime.ncomp ? 9 : 0);
 	if (ARG(2))
 		wr32(ARG(2), 0);
 	RET(1, 3);

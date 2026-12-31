@@ -31,11 +31,11 @@ struct Activity {
 struct Shared {
     /// What the profile should show. None while the game shows its own.
     want: Option<Activity>,
-    /// The server of the game being started, None in the launcher.
-    server: Option<String>,
+    /// The games starting or running: the account, and its server's name.
+    games: Vec<(String, String)>,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { want: None, server: None });
+static SHARED: Mutex<Shared> = Mutex::new(Shared { want: None, games: Vec::new() });
 static START: OnceLock<u64> = OnceLock::new();
 
 fn on() -> bool {
@@ -80,27 +80,41 @@ pub fn start() {
 
 /// Play was pressed for `account`.
 pub fn begin_play(account: &Account) {
-    let server = server_label(account);
-    set("Starting the game", &server);
-    SHARED.lock().unwrap().server = Some(server);
+    SHARED.lock().unwrap().games.push((account.id.clone(), server_label(account)));
+    show(&account.id, "Starting the game");
+}
+
+/// Shows a starting game's progress. A game beside another says nothing: the first one's own
+/// presence is on the profile.
+fn show(account_id: &str, details: &str) {
+    let mut s = SHARED.lock().unwrap();
+    let state = match s.games.as_slice() {
+        [(id, server)] if id == account_id => server.clone(),
+        _ => return,
+    };
+    s.want = Some(Activity { details: details.into(), state });
 }
 
 /// The launch's progress (game.rs state): the update, the sign-in, then the game takes over.
-pub fn game_state(state: &str) {
-    let mut s = SHARED.lock().unwrap();
-    let Some(server) = s.server.clone() else { return };
+pub fn game_state(account_id: &str, state: &str) {
     match state {
-        "updating" | "installing" => s.want = Some(Activity { details: "Updating the game".into(), state: server }),
-        "signing-in" => s.want = Some(Activity { details: "Signing in".into(), state: server }),
-        "running" => s.want = None,
+        "updating" | "installing" => show(account_id, "Updating the game"),
+        "signing-in" => show(account_id, "Signing in"),
+        "running" => SHARED.lock().unwrap().want = None,
         _ => {}
     }
 }
 
 /// The game exited, or never started.
-pub fn end_play() {
-    SHARED.lock().unwrap().server = None;
-    set("In the launcher", "");
+pub fn end_play(account_id: &str) {
+    let none = {
+        let mut s = SHARED.lock().unwrap();
+        s.games.retain(|(id, _)| id != account_id);
+        s.games.is_empty()
+    };
+    if none {
+        set("In the launcher", "");
+    }
 }
 
 trait Pipe: Read + Write + Send {}
@@ -246,18 +260,25 @@ mod tests {
 
     #[test]
     fn play_hands_the_profile_to_the_game_and_takes_it_back() {
-        let a = Account { kind: crate::config::LSB.into(), profile: Profile::Phoenix, ..Default::default() };
+        let a = Account { id: "a".into(), kind: crate::config::LSB.into(), profile: Profile::Phoenix, ..Default::default() };
+        let b = Account { id: "b".into(), ..Default::default() };
         set("In the launcher", "");
-        game_state("signing-in"); // a sign-in check, not a launch: no change
+        game_state("a", "signing-in"); // a sign-in check, not a launch: no change
         assert_eq!(want(), Some(("In the launcher".into(), "".into())));
         begin_play(&a);
-        game_state("updating");
+        game_state("a", "updating");
         assert_eq!(want(), Some(("Updating the game".into(), "Phoenix XI".into())));
-        game_state("signing-in");
+        game_state("a", "signing-in");
         assert_eq!(want(), Some(("Signing in".into(), "Phoenix XI".into())));
-        game_state("running");
+        game_state("a", "running");
         assert_eq!(want(), None);
-        end_play();
+        // a second account beside it leaves the profile to the first one's game
+        begin_play(&b);
+        game_state("b", "signing-in");
+        assert_eq!(want(), None);
+        end_play("b");
+        assert_eq!(want(), None);
+        end_play("a");
         assert_eq!(want(), Some(("In the launcher".into(), "".into())));
     }
 

@@ -49,7 +49,21 @@ extern const GuestFn rt_orig_window_row_point;
 extern GuestFn rt_wrap_menu_text_draw;
 extern const GuestFn rt_orig_menu_text_draw;
 #endif
+#if defined(FFXI_WRAP_SPRITE_DRAW) && defined(FFXI_WRAP_SPRITE_DRAW_SIZED)
+extern GuestFn rt_wrap_sprite_draw;
+extern const GuestFn rt_orig_sprite_draw;
+extern GuestFn rt_wrap_sprite_draw_sized;
+extern const GuestFn rt_orig_sprite_draw_sized;
+#endif
+#if defined(FFXI_WRAP_MOJI_DRAW)
+extern GuestFn rt_wrap_moji_draw;
+extern const GuestFn rt_orig_moji_draw;
+#endif
 #if defined(FFXI_WRAP_COMPASS_DRAW)
 extern GuestFn rt_wrap_compass_draw;
 extern const GuestFn rt_orig_compass_draw;
+#endif
+#if defined(FFXI_WRAP_CONTACT_ACTOR)
+extern GuestFn rt_wrap_contact_actor;
+extern const GuestFn rt_orig_contact_actor;
 #endif

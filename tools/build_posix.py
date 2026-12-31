@@ -22,9 +22,14 @@
         (host/svc), without the game (tests/svc/svc_test.c)
   python3 tools/build_posix.py pacetest                  frame pacing
         (host/pace.c) against a made-up display, without the game
-        (tests/host/pace_test.c), plus the group clock on Linux
+        (tests/host/pace_test.c), plus the frame timer on macOS and the
+        group clock on Linux
   python3 tools/build_posix.py giltest                   gil counter input
         (host/gil_input.h), without the game (tests/host/gil_input_test.c)
+  python3 tools/build_posix.py geartest                  gear rules and
+        their files (host/mods/gear*.c), and packets sent beside others
+        (host/svc/packets.c), without the game (tests/host/gear_test.c,
+        tests/svc/packets_test.c)
   python3 tools/build_posix.py datuitest --game <folder>  the game's UI art read from its DATs (host/ui/datui.c):
         parse checks, and renders in build/datui/ (tests/host/datui_test.c)
   python3 tools/build_posix.py app --game <folder> [--server name] [--resolution WxH]
@@ -61,9 +66,11 @@ viewer folder from the same install next to it.
 import argparse
 import concurrent.futures
 import glob
+import hashlib
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -147,6 +154,8 @@ CFLAGS += _march_flags(CC)
 CFLAGS += shlex.split(os.environ.get('XI_CFLAGS', ''))  # e.g. -DRT_WATERMARK
 CFLAGS += thirdparty.PIE
 PIE_LINK = ['-pie'] if thirdparty.PIE else []  # host64 above 4 GB (thirdparty.PIE)
+HEADLESS_LINK = []
+PROFILE_KEY = []
 # the generated C: every label and local is emitted whether used or not
 GEN_WARNINGS = [
     '-Wno-unused-label', '-Wno-unused-variable', '-Wno-unused-but-set-variable',
@@ -169,7 +178,7 @@ GFX_QUEUE = (sys.platform != 'darwin' and
              not in ('0', 'off', 'false'))
 # the back end's own flags, for the host's sources only: the game's objects
 # serve both builds
-GFX_CFLAGS = (['-DXI_GFX_METAL'] if sys.platform == 'darwin' and
+GFX_CFLAGS = (['-DXI_GFX_METAL', '-DXI_WALL'] if sys.platform == 'darwin' and
               not VK_ON_MAC else ['-DXI_GFX_VULKAN'])
 if GFX_QUEUE:
     GFX_CFLAGS.append('-DGFX_QUEUE')
@@ -178,13 +187,16 @@ if sys.platform == 'darwin' and not VK_ON_MAC:
                    'runtime/portable/gfx/gfx_pbr_pack.c',
                    'runtime/portable/gfx/gfx_upscale.c',
                    'runtime/portable/gfx/gfx_metal.m']
+    WALL_SOURCES = ['host/wall/wall_game.m', 'host/wall/link.c']
     GFX_LIBS = ['-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'Foundation',
                 '-weak_framework', 'MetalFX',  # MetalFX: the upscaler (macOS 13 on)
+                '-framework', 'IOSurface',  # the wall's pictures
                 # Security: the sign-in screen's saved passwords
                 '-framework', 'Security',
                 # zlib: FFXI_FRAME_DUMP's PNGs
                 '-lz']
 else:
+    WALL_SOURCES = []
     # Vulkan 1.3 (gfx_vulkan.c), its shaders compiled with glslang, memory through VMA (third_party/vma)
     GFX_SOURCES = ['runtime/portable/gfx/gfx_fx.c', 'runtime/portable/gfx/gfx_scene.c', 'runtime/portable/gfx/gfx_msl.c', 'runtime/portable/gfx/gfx_msl_shaders.c',
                    'runtime/portable/gfx/gfx_pbr_pack.c',
@@ -236,6 +248,7 @@ HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d
                 'host/frametrace.c', 'host/pace.c', 'host/group_clock.c',
                 'host/kzpose.c', 'host/kzpose_core.c', 'host/kzpose_fast.c',
                 'host/kzpose_trace.c', 'host/calclight.c', 'host/envfast.c',
+                'host/collfast.c',
                 'host/mathfast.c', 'host/ftol.c', 'host/uifast.c',
                 'host/uipkt.c', 'host/kzdraw.c', 'host/svc/life.c',
                 'host/svc/config.c', 'host/svc/svc.c', 'host/svc/guest.c',
@@ -243,13 +256,23 @@ HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d
                 'host/svc/patch.c', 'host/svc/game.c',
                 'host/svc/res.c', 'host/svc/keys.c',
                 'host/svc/overlay.c', 'host/svc/cmd.c', 'host/svc/mods.c',
+                'host/svc/undo.c',
                 'host/svc/panel.c', 'host/svc/clock.c', 'host/svc/draw.c',
-                'host/svc/gameui.c', 'host/svc/claims.c',
+                'host/svc/gameui.c', 'host/svc/claims.c', 'host/svc/skin.c',
+                'host/svc/contact.c',
+                'host/svc/ipc.c', 'host/svc/ipc_local.c',
+                'host/svc/peers.c', 'host/svc/peers_game.c',
                 'host/mod_list.c', 'generated/mods/mods_table.c'
-                ] + build.mods.sources() + GFX_SOURCES
+                ] + build.mods.sources() + GFX_SOURCES + WALL_SOURCES
 # the addon host (host/addons/, docs/addons.md): C, C++ (ImGui) and its embedded Lua
-ADDON_SOURCES = sorted('host/addons/' + f for f in os.listdir(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'host', 'addons'))
-                       if f.endswith('.c') or f.endswith('.cpp')) + ['generated/addons_lua.c']
+# with the mods (host/mods/), which draw and take input through it
+_HOST = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    'host')
+ADDON_SOURCES = sorted(
+    'host/' + d + '/' + f for d in ('addons', 'mods')
+    for f in os.listdir(os.path.join(_HOST, d))
+    if f.endswith('.c') or f.endswith('.cpp')) + ['generated/addons_lua.c']
 ADDON_LIBS = ('luajit', 'imgui', 'luasocket', 'lfs', 'sqlite')
 def bundle_jobskins(crystal):
     """Per-job pad skins (xi.panel.set_skin) as crystal/<JOB>/, from the folder XOA_JOBSKINS names
@@ -313,7 +336,11 @@ def pol(rust_target=None, out=None, env=None):
     print('>', ' '.join(cmd), flush=True)
     subprocess.check_call(cmd, env=dict(os.environ, **(env or {})))
     archive = os.path.join(target_dir, *([rust_target] if rust_target else []), 'release', m['lib'])
-    return sources, ['-DFFXI_POL', '-I', folder, '-I', os.path.join(root, 'host')], [archive]
+    host = os.path.join(root, 'host')
+    # its sign-in source includes signin_pol.h by name
+    flags = ['-DFFXI_POL', '-I', folder, '-I', host,
+             '-I', os.path.join(host, 'signin')]
+    return sources, flags, [archive]
 
 
 # Keep the PlayOnline client out of what a build exports. Hosts export their
@@ -374,7 +401,7 @@ def compile_stale(sources, objdir, extra):
     """
     os.makedirs(os.path.join(ROOT, objdir), exist_ok=True)
     flags_file = os.path.join(ROOT, objdir, '.flags')
-    want = json.dumps(CC + CXX + CFLAGS + extra)
+    want = json.dumps(CC + CXX + CFLAGS + extra + PROFILE_KEY)
     try:
         with open(flags_file) as f:
             recorded = f.read()
@@ -478,10 +505,34 @@ def addons(make=True):
     return cflags, libs + (['-lc++'] if sys.platform == 'darwin' else ['-lstdc++', '-ldl'])
 
 
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
+
+
 def names_build(s):
-    """Whether a source of ours includes build.h (a game build's addresses): compiled per build."""
-    with open(os.path.join(ROOT, s), errors='replace') as f:
-        return '"build.h"' in f.read()
+    """Whether a source of ours includes build.h, itself or through a header.
+
+    build.h has a game build's addresses, so these are compiled per build.
+    generated/mods must be written first (build.mods.write).
+    """
+    folders = [os.path.join(ROOT, d) for d in
+               ('runtime', 'runtime/portable', 'generated', 'host/addons')]
+    todo, seen = [os.path.join(ROOT, s)], set()
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        with open(path, encoding='utf-8', errors='replace') as f:
+            names = INCLUDE.findall(f.read())
+        if 'build.h' in names:
+            return True
+        for name in names:
+            for d in [os.path.dirname(path)] + folders:
+                header = os.path.normpath(os.path.join(d, name))
+                if os.path.isfile(header):
+                    todo.append(header)
+                    break
+    return False
 
 
 def kit(out):
@@ -501,9 +552,8 @@ def kit(out):
     tls_cflags, tls_libs = tls()
     addon_cflags, addon_libs = addons()
     every = PORTABLE + HOST_SOURCES + ADDON_SOURCES + SAMPLER_SOURCES
-    device = [
-        s for s in every if not s.startswith('generated/') and names_build(s)
-    ]
+    build.mods.write()
+    device = [s for s in every if names_build(s)]
     objs = compile_stale(
         [s for s in every if s not in device], 'build/kit-obj',
         sdl_cflags + tls_cflags + addon_cflags + GFX_CFLAGS)
@@ -549,6 +599,35 @@ def kit(out):
     print('kit in %s: %d libraries, %d sources left for the device' % (out, len(libs), len(device)))
 
 
+def headless_options(ap, args):
+    """Enable optional Clang optimizations for the Linux headless host."""
+    if not args.thinlto and args.pgo_profile is None:
+        return
+    if args.target != 'host64-headless':
+        ap.error('--thinlto and --pgo-profile require host64-headless')
+    if any(_cc_info(cc)[0] for cc in (CC, CXX)):
+        ap.error('use XI_CC=clang and XI_CXX=clang++ for ThinLTO or PGO')
+    HEADLESS_LINK.append('-fuse-ld=lld')
+    if args.thinlto:
+        CFLAGS.append('-flto=thin')
+        HEADLESS_LINK.extend(['-flto=thin', '-Wl,--lto-O3'])
+    if args.pgo_profile is not None:
+        path = os.path.abspath(args.pgo_profile)
+        try:
+            with open(path, 'rb') as profile:
+                data = profile.read()
+        except OSError as exc:
+            ap.error(str(exc))
+        if not data:
+            ap.error('empty profile: ' + path)
+        # A new profile at the same path must invalidate cached objects.
+        PROFILE_KEY.append(hashlib.sha256(data).hexdigest())
+        flag = '-fprofile-use=' + path
+        CFLAGS.append(flag)
+        if args.thinlto:
+            HEADLESS_LINK.append(flag)
+
+
 def link_headless(objs, flags, libs, from_kit=False):
     """Build the Linux host without the Vulkan device or render queue."""
     host = [s for s in HOST_SOURCES if s not in GFX_SOURCES]
@@ -556,13 +635,15 @@ def link_headless(objs, flags, libs, from_kit=False):
                ['runtime/portable/gfx/gfx_null.c'])
     objdir = 'build/obj/host64-headless'
     if from_kit:
-        sources.append('host/kit_mem.c')
+        # Only the Zig kit link supplies compiler_rt's memory functions.
+        if not HEADLESS_LINK:
+            sources.append('host/kit_mem.c')
         objdir += '-kit'
     flags = flags + ['-DXI_GFX_NULL', '-DXI_SAMPLER_POSIX']
     objs = objs + compile_stale(sources, objdir, flags)
     output = 'build/host64-headless'
-    run((CXX if from_kit else CC) + PIE_LINK + ['-o', output] + objs + libs +
-        ['-rdynamic'])
+    run((CXX if from_kit else CC) + PIE_LINK + HEADLESS_LINK +
+        ['-o', output] + objs + libs + ['-rdynamic'])
     print(f'built {output}')
 
 
@@ -682,8 +763,9 @@ def gfxtest():
     # gfx_test and d3d8_test include raw gfx.h and test the back end directly
     # without the render queue.
     gfx = [s for s in GFX_SOURCES if not s.endswith('/gfx_queue.c')]
-    objs = compile_stale(gfx + ['tests/gfx/gfx_test.c'], 'build/gfxtest',
-                         sdl_cflags)
+    alone = gfx + ['runtime/portable/recfile.c',
+                   'runtime/portable/plat_posix.c', 'tests/gfx/gfx_test.c']
+    objs = compile_stale(alone, 'build/gfxtest', sdl_cflags)
     run(CC + ['-o', 'build/gfx_test'] + objs + sdl_libs + GFX_LIBS)
     run(['build/gfx_test'])
     objs = compile_stale(d3d + gfx, 'build/d3d8test', sdl_cflags)
@@ -728,16 +810,74 @@ def svctest():
     run(CC + CFLAGS + ['-o', 'build/svc_test/svc_test',
                        'tests/svc/svc_test.c', 'host/svc/life.c',
                        'host/svc/config.c', 'host/svc/overlay.c',
-                       'host/svc/mods.c'])
+                       'host/svc/mods.c', 'host/svc/undo.c',
+                       'runtime/hookreg.c', 'runtime/portable/savefile.c',
+                       'runtime/portable/plat_posix.c'])
     run(['build/svc_test/svc_test', 'build/svc_test'])
+    run(CC + CFLAGS + ['-o', 'build/svc_test/savefile_test',
+                       'tests/runtime/savefile_test.c',
+                       'runtime/portable/savefile.c',
+                       'runtime/portable/plat_posix.c'])
+    run(['build/svc_test/savefile_test', 'build/svc_test'])
+    run(CC + CFLAGS + ['-o', 'build/svc_test/recfile_test',
+                       'tests/runtime/recfile_test.c',
+                       'runtime/portable/recfile.c',
+                       'runtime/portable/plat_posix.c'])
+    run(['build/svc_test/recfile_test', 'build/svc_test'])
+    run(CC + CFLAGS + ['-o', 'build/svc_test/ipc_test',
+                       'tests/svc/ipc_test.c', 'host/svc/ipc.c',
+                       'host/svc/ipc_local.c', 'host/svc/undo.c',
+                       'runtime/portable/plat_posix.c'])
+    run(['build/svc_test/ipc_test'])
+    run(CC + CFLAGS + ['-o', 'build/svc_test/peers_test',
+                       'tests/svc/peers_test.c', 'host/svc/peers.c',
+                       'host/svc/ipc.c', 'host/svc/ipc_local.c',
+                       'host/svc/undo.c', 'runtime/portable/plat_posix.c'])
+    run(['build/svc_test/peers_test'])
+    run(CC + CFLAGS + ['-o', 'build/svc_test/trail_test',
+                       'tests/host/trail_test.c',
+                       'mods/multibox/src/trail.c', '-lm'])
+    run(['build/svc_test/trail_test'])
+    run(CC + CFLAGS + ['-o', 'build/svc_test/formation_test',
+                       'tests/host/formation_test.c',
+                       'mods/multibox/src/formation.c', '-lm'])
+    run(['build/svc_test/formation_test'])
+
+
+def wall():
+    """The window that shows several games (docs/wall.md)."""
+    if sys.platform != 'darwin':
+        raise SystemExit('the wall is macOS only so far')
+    sdl_cflags, sdl_libs = sdl()
+    objs = compile_stale(
+        ['host/wall/main.c', 'host/wall/link.c', 'host/wall/layout.c',
+         'host/wall/view.m'], 'build/obj/wall', sdl_cflags)
+    run(CC + ['-o', 'build/wall'] + objs + sdl_libs +
+        ['-framework', 'Metal', '-framework', 'QuartzCore',
+         '-framework', 'IOSurface', '-framework', 'AppKit',
+         '-framework', 'CoreText', '-framework', 'ImageIO', '-lbsm'])
+
+
+def walltest():
+    """Test the wall's layouts without a game."""
+    os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
+    run(CC + CFLAGS + ['-o', 'build/wall_layout_test',
+                       'tests/wall/layout_test.c', 'host/wall/layout.c',
+                       '-lm'])
+    run(['build/wall_layout_test'])
 
 
 def pacetest():
-    """Test display pacing and the Linux group clock without the game."""
+    """Test display pacing and platform timers without the game."""
     os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
     run(CC + CFLAGS + ['-I', 'host', '-o', 'build/pace_test',
                        'tests/host/pace_test.c', 'host/pace.c', '-lm'])
     run(['build/pace_test'])
+    if sys.platform == 'darwin':
+        run(CC + CFLAGS + ['-o', 'build/frame_timer_test',
+                           'tests/runtime/frame_timer_test.c',
+                           'runtime/portable/plat_posix.c'])
+        run(['build/frame_timer_test'])
     if sys.platform == 'linux':
         run(CC + CFLAGS + ['-I', 'host', '-o', 'build/group_clock_test',
                            'tests/host/group_clock_test.c',
@@ -754,6 +894,26 @@ def giltest():
     run(CC + CFLAGS + ['-I', 'host', '-I', 'third_party/sdl3/include', '-o',
                        'build/gil_input_test', 'tests/host/gil_input_test.c'])
     run(['build/gil_input_test'])
+
+
+def geartest():
+    """Test the gear rules and their files without the game."""
+    out = os.path.join(ROOT, 'build', 'gear_test')
+    os.makedirs(out, exist_ok=True)
+    run(CC + CFLAGS + ['-Wall', '-o', 'build/gear_test/gear_test',
+                       'tests/host/gear_test.c', 'host/mods/gearrules.c',
+                       'host/mods/gearfile.c', 'host/mods/geartext.c',
+                       'host/mods/gearwear.c', 'host/mods/gearcmd.c',
+                       'runtime/portable/plat_posix.c', '-lm', '-lpthread'])
+    run(['build/gear_test/gear_test', 'build/gear_test'])
+    # a game build with no hooks, found before generated/build.h
+    stub = os.path.join(out, 'build.h')
+    with open(stub, 'w', encoding='utf-8') as f:
+        f.write('#define FFXI_BUILD "test"\n')
+    run(CC + ['-I', out] + CFLAGS + ['-I', 'host', '-o',
+                                     'build/gear_test/packets_test',
+                                     'tests/svc/packets_test.c'])
+    run(['build/gear_test/packets_test'])
 
 
 DESKTOP_ID = 'xi-on-anything'  # host64's app id on Linux (host64.c XI_APP_ID)
@@ -872,6 +1032,10 @@ def app(game, a):
     os.makedirs(res)
     exe = os.path.join(macos, APP_NAME)
     shutil.copy(os.path.join(ROOT, 'build', 'host64'), exe)
+    # one window for several games, which the launcher starts (docs/wall.md)
+    wall()
+    wall_exe = os.path.join(macos, 'wall')
+    shutil.copy(os.path.join(ROOT, 'build', 'wall'), wall_exe)
     shutil.copy(os.path.join(ROOT, 'assets', 'ffxi.reg'), res)
     shutil.copy(os.path.join(ROOT, 'platforms', 'macos', 'icon.icns'), res)
     shutil.copy(os.path.join(ROOT, 'build', 'runtime.json'), res)  # the launcher's rebuild check
@@ -880,6 +1044,10 @@ def app(game, a):
     shutil.copytree(os.path.join(ROOT, 'assets', 'crystal'), os.path.join(res, 'crystal'),
                     ignore=shutil.ignore_patterns('*.md'))
     bundle_jobskins(os.path.join(res, 'crystal'))
+    os.makedirs(os.path.join(res, 'fonts'))
+    for font in buildinfo.GAME_FONTS:
+        shutil.copy(os.path.join(buildinfo.FONTS, font),
+                    os.path.join(res, 'fonts'))
     keys = {'FFXIGameFolder': game}
     if a.server:
         keys['FFXIServer'] = a.server
@@ -919,7 +1087,9 @@ def app(game, a):
     with open(os.path.join(contents, 'Info.plist'), 'w') as f:
         f.write(APP_INFO_PLIST.replace('@NAME@', APP_NAME).replace('@VERSION@', buildinfo.runtime()['version'])
                 .replace('@EXTRA@', extra))
-    libs = bundle_dylibs(exe, os.path.join(contents, 'Frameworks'))
+    frameworks = os.path.join(contents, 'Frameworks')
+    bundle_dylibs(wall_exe, frameworks)
+    libs = bundle_dylibs(exe, frameworks)
     identity = signing_identity(a.sign_identity)
     run(['codesign', '--force', '--deep', '--sign', identity, bundle])
     if identity == '-':
@@ -957,11 +1127,17 @@ def main():
     ap.add_argument('target', choices=[
         'prepare', 'boot64', 'host64', 'gfxtest', 'vfstest', 'keytest',
         'hookstest',
-        'grasstest', 'pacetest', 'svctest', 'giltest', 'datuitest', 'app',
+        'grasstest', 'pacetest', 'svctest', 'wall', 'walltest', 'giltest',
+        'geartest',
+        'datuitest', 'app',
         'kit',
         'desktop', 'host64-headless', 'host64-headless-vk'])
     ap.add_argument('--out', default='build/kit')  # kit: where it goes
     ap.add_argument('--kit')  # host64: build from this kit
+    ap.add_argument('--thinlto', action='store_true',
+                    help='build host64-headless with Clang ThinLTO and lld')
+    ap.add_argument('--pgo-profile', metavar='PATH',
+                    help='use a Clang .profdata file for host64-headless')
     ap.add_argument('--game', default=os.path.expanduser('~/SquareEnix/FINAL FANTASY XI'))
     # app: its first-run defaults (host/appdefaults.h)
     ap.add_argument('--server')
@@ -981,6 +1157,7 @@ def main():
     args = ap.parse_args()
     if args.target.startswith('host64-headless') and sys.platform != 'linux':
         ap.error(f'{args.target} requires Linux')
+    headless_options(ap, args)
     if args.target == 'gfxtest':
         return gfxtest()
     if args.target == 'vfstest':
@@ -993,10 +1170,16 @@ def main():
         return grasstest()
     if args.target == 'pacetest':
         return pacetest()
+    if args.target == 'wall':
+        return wall()
+    if args.target == 'walltest':
+        return walltest()
     if args.target == 'svctest':
         return svctest()
     if args.target == 'giltest':
         return giltest()
+    if args.target == 'geartest':
+        return geartest()
     if args.target == 'kit':
         return kit(args.out)
     game = os.path.abspath(args.game)

@@ -14,7 +14,7 @@
 enum life_phase {
 	LIFE_SETUP, /* once, after the host's own setup, before the game */
 	LIFE_FRAME, /* every frame, at present, before frame pacing */
-	LIFE_SHUTDOWN, /* once, after the game returns */
+	LIFE_SHUTDOWN, /* once, after the game returns or the player quits */
 	LIFE_PHASES
 };
 

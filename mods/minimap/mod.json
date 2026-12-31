@@ -1,0 +1,8 @@
+{
+  "name": "minimap",
+  "title": "Minimap",
+  "description": "The zone map in a corner of the screen, in place of the compass.",
+  "version": "1.0",
+  "platforms": ["*"],
+  "default": "off"
+}

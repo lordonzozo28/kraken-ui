@@ -38,6 +38,7 @@ struct XiLSettings {
 	/* 0, the default, never writes the password to the card. */
 	int remember;
 	int wide; /* XI_LW_* */
+	int fps; /* the game's frame-rate counter, FFXI_FPS=1 */
 	char host[XI_L_PATH];
 	char user[XI_L_NAME];
 	char pass[XI_L_NAME];
@@ -58,14 +59,16 @@ void xi_ls_parse(struct XiLSettings *s, const char *text);
 size_t xi_ls_write(const struct XiLSettings *s, char *out, size_t cap);
 void xi_ls_data_dir(const struct XiLSettings *s, char *out, size_t cap);
 const char *xi_ls_host(const struct XiLSettings *s);
+/* The game folder is on the USB drive. */
+int xi_ls_on_usb(const struct XiLSettings *s);
 /* The Wii's game settings, wii.reg beside the game folder (sd:/xi/wii.reg). */
 void xi_ls_reg_path(const struct XiLSettings *s, char *out, size_t cap);
 /*
  * The game's arguments as a network boot gives them: --game, --data-dir,
  * --reg-final (only when reg_final is not NULL, so the caller has seen the
  * file), --server, --user, --pass, then FFXI_WII_WIDESCREEN=0 or 1 unless
- * Wii Settings decide. The pointers point into buf. Returns their number,
- * or -1 if buf or argv is too small.
+ * Wii Settings decide, and FFXI_FPS=1 when the counter is on. The pointers
+ * point into buf. Returns their number, or -1 if buf or argv is too small.
  */
 int xi_ls_args(const struct XiLSettings *s, const char *reg_final,
 	       const char **argv, int max, char *buf, size_t cap);
@@ -81,9 +84,12 @@ int xi_l_game_args(int argc, char *const *in, const struct XiLSettings *s,
 		   size_t cap);
 /*
  * An argument for the launcher, not the game: FFXI_WII_LAUNCHER=...,
- * FFXI_WII_UPDATE...=... or FFXI_WII_GAME_DOL=....
+ * FFXI_WII_UPDATE...=..., FFXI_WII_GAME_DOL=... or XI_L_USB_MISSING.
  */
 int xi_l_own_arg(const char *a);
+/* The game gives this when it starts the launcher for want of the drive. */
+#define XI_L_USB_MISSING "FFXI_WII_USB_MISSING=1"
+int xi_l_usb_missing(int argc, char *const *argv);
 /* FFXI_WII_LAUNCHER=0: no menu, start the game with settings.ini's settings. */
 int xi_l_menu_wanted(int argc, char *const *argv);
 
@@ -99,6 +105,8 @@ int xi_l_menu_wanted(int argc, char *const *argv);
 #define XI_DOL_ARGS_ROOM 0x8000u
 #define XI_DOL_GO_AT 0x817F0000u /* where go.S runs */
 #define XI_DOL_GO_ROOM 0x1000u
+/* loader/go.S */
+extern const uint8_t xi_go[], xi_go_end[];
 /*
  * NULL when the DOL (size bytes, copied at copy_at) can start: every section
  * inside the file and in memory (MEM1 from 0x80003400 up to the command line,
@@ -170,6 +178,8 @@ enum {
 	XI_LR_PASS,
 	XI_LR_REMEMBER,
 	XI_LR_WIDE,
+	XI_LR_FPS,
+	XI_LR_PLACE, /* the game folder's device: the SD card or USB */
 	XI_LR_GAME,
 	XI_LR_UPDATE, /* disabled when the updater is not linked */
 	XI_LR_EXIT,
@@ -205,8 +215,8 @@ extern const char *const xi_lk_special_names[XI_LK_SPECIALS];
  * The screen's layout in the launcher's 640 x 480 column. launcher_wii.c
  * draws at these, and the pointer hits them.
  */
-#define XI_LM_TOP 104 /* the menu's first row */
-#define XI_LM_PITCH 30 /* its rows' spacing */
+#define XI_LM_TOP 92 /* the menu's first row */
+#define XI_LM_PITCH 26 /* its rows' spacing */
 #define XI_LM_X0 40
 #define XI_LM_X1 600
 #define XI_LK_X 45 /* the keyboard's keys */
@@ -219,8 +229,9 @@ struct XiLauncher {
 	int screen; /* XI_LSCR_* */
 	int cursor; /* the menu's row */
 	int dirty; /* the settings differ from the card's copy */
-	int have_usb; /* usb: is mounted, the game folder's other place */
+	int have_usb; /* usb: is mounted */
 	int have_update; /* the updater is linked */
+	int usb_missing; /* the game came back without its USB drive */
 	/*
 	 * Play asked for something missing (account, password, host): go on
 	 * to start the game once the keyboard is done.

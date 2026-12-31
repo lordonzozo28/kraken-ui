@@ -1,10 +1,22 @@
 /* The event bus (events.h). */
 #include "events.h"
+#include "undo.h"
 
 #define XI_EVENT_CLIENTS 8
 
 static const struct xi_events_client *g_clients[XI_EVENT_CLIENTS];
 static int g_nclients;
+
+static void undo(void *c, void *unused)
+{
+	(void)unused;
+	for (int i = 0; i < g_nclients; ++i) {
+		if (g_clients[i] != c)
+			continue;
+		for (g_nclients--; i < g_nclients; ++i)
+			g_clients[i] = g_clients[i + 1];
+	}
+}
 
 int xi_events_add(const struct xi_events_client *c)
 {
@@ -14,6 +26,7 @@ int xi_events_add(const struct xi_events_client *c)
 	if (g_nclients == XI_EVENT_CLIENTS)
 		return -1;
 	g_clients[g_nclients++] = c;
+	undo_add(undo, (void *)c, NULL);
 	return 0;
 }
 

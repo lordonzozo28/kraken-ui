@@ -21,6 +21,8 @@ mod installer;
 mod ios_game;
 mod installs;
 mod lsb;
+mod mods;
+mod gameupdate;
 mod gamever;
 mod phone;
 mod provider;
@@ -28,6 +30,7 @@ mod selfupdate;
 mod serverfiles;
 #[cfg(any(target_os = "linux", test))]
 mod steamart;
+mod wall;
 
 use config::LauncherConfig;
 use game::{LaunchRequest, Paths, Running};
@@ -340,6 +343,8 @@ struct InstallInfo {
     /// Android: the install's build when the app plays it, else the newest it knows, so the
     /// window can say which an unsupported install should be
     plays: String,
+    /// the launcher's own install stopped while unpacking (then found is false)
+    unpacking: bool,
 }
 
 /// The overlays in a folder of overlays (XIPivot's DATs folder), empty for a single overlay.
@@ -358,8 +363,10 @@ async fn install_info(game_path: String) -> Result<InstallInfo, String> {
 
 fn install_info_now(game_path: String) -> InstallInfo {
     let game = std::path::Path::new(&game_path);
-    if game_path.is_empty() || !game.join("FFXiMain.dll").exists() {
-        return InstallInfo { found: false, version: String::new(), supported: false, build: String::new(), plays: String::new() };
+    // an unpack that stopped leaves FFXiMain.dll without the rest: unfinished, not an unknown build
+    let unpacking = !game_path.is_empty() && gamefiles::unfinished(game);
+    if game_path.is_empty() || unpacking || !game.join("FFXiMain.dll").exists() {
+        return InstallInfo { found: false, version: String::new(), supported: false, build: String::new(), plays: String::new(), unpacking };
     }
     let sha = gamever::ffximain_sha256(game).unwrap_or_default();
     // a build host64 knows: the game is downloaded for it (installer.rs)
@@ -373,6 +380,7 @@ fn install_info_now(game_path: String) -> InstallInfo {
         supported,
         build: sha.get(..12).unwrap_or_default().to_string(),
         plays,
+        unpacking: false,
     }
 }
 
@@ -411,6 +419,7 @@ struct LoggedIn {
 #[tauri::command]
 async fn login(
     app: AppHandle,
+    running: State<'_, Arc<Running>>,
     passwords: State<'_, Passwords>,
     account_id: String,
     password: String,
@@ -421,7 +430,8 @@ async fn login(
     let account = find_account(&cfg, &account_id)?;
     let (password, second_password, saved) = credentials(&passwords, &account, password, second_password)?;
     let req = LaunchRequest { account, password, second_password, otp };
-    let message = tauri::async_runtime::spawn_blocking(move || game::login(&app, &cfg, &req))
+    let running = running.inner().clone();
+    let message = tauri::async_runtime::spawn_blocking(move || game::login(&app, &running, &cfg, &req))
         .await
         .map_err(|e| e.to_string())??;
     Ok(LoggedIn { saved, message })
@@ -442,8 +452,7 @@ struct GameFilesDefaults {
     game: String,
     download_dir: String,
     download_bytes: u64,
-    /// the room an install from Square Enix takes at its peak: the set and the game together, or
-    /// on a phone (which drops the set as it unpacks it) the game and about one volume more
+    /// the free room an install from Square Enix still takes, past what a stopped one left
     needed_bytes: u64,
     /// free where the install goes, when that can be told
     free_bytes: Option<u64>,
@@ -454,17 +463,19 @@ struct GameFilesDefaults {
     documents: String,
 }
 
-#[tauri::command]
+// async: sizing a stopped install walks its files, too slow for the main thread
+#[tauri::command(async)]
 fn game_files_defaults() -> GameFilesDefaults {
     let root = gamefiles::default_root();
+    let partial = gamefiles::partial(&root);
     GameFilesDefaults {
         game: gamefiles::game_dir(&root).to_string_lossy().into_owned(),
         download_dir: gamefiles::default_download_dir(&root).to_string_lossy().into_owned(),
         root: root.to_string_lossy().into_owned(),
-        download_bytes: gamefiles::PARTS.iter().map(|p| p.size).sum(),
-        needed_bytes: gamefiles::needed_bytes(cfg!(any(target_os = "android", target_os = "ios"))),
+        download_bytes: gamefiles::DOWNLOAD_BYTES,
+        needed_bytes: gamefiles::room_left(cfg!(any(target_os = "android", target_os = "ios")), &partial),
         free_bytes: gamefiles::free_bytes(&root),
-        partial: gamefiles::partial(&root),
+        partial,
         documents: if cfg!(target_os = "ios") {
             std::env::var("HOME").map(|h| format!("{h}/Documents")).unwrap_or_default()
         } else {
@@ -503,13 +514,16 @@ async fn install_from_url(app: AppHandle, id: String, url: String) -> Result<Str
         let _awake = Awake::new();
         #[cfg(target_os = "android")]
         let mut shown = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        let mut throttle = installer::Throttle::default();
         let mut report = |p: installer::Progress| {
             #[cfg(target_os = "android")]
             if shown.elapsed() >= std::time::Duration::from_secs(1) {
                 shown = std::time::Instant::now();
                 android_game::install_progress(&p.label, &p.detail, p.fraction.unwrap_or(-1.0));
             }
-            let _ = app.emit("install-progress", serde_json::json!({ "id": id, "progress": p }));
+            if throttle.due(&p) {
+                let _ = app.emit("install-progress", serde_json::json!({ "id": id, "progress": p }));
+            }
         };
         installs::from_url(&url, &dest, &mut report).map(|p| p.to_string_lossy().into_owned())
     })
@@ -532,6 +546,7 @@ async fn install_from_url(app: AppHandle, id: String, url: String) -> Result<Str
 /// { id, progress }. Returns { game, dats, version }.
 #[tauri::command]
 async fn install_horizon(app: AppHandle, id: String) -> Result<serde_json::Value, String> {
+    no_games(&app)?;
     let dest = installs::dir_of(&id)?;
     #[cfg(target_os = "android")]
     android_game::install_started("Installing HorizonXI", "Starting");
@@ -541,11 +556,15 @@ async fn install_horizon(app: AppHandle, id: String) -> Result<serde_json::Value
         let _awake = Awake::new();
         #[cfg(target_os = "android")]
         let mut shown = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        let mut throttle = installer::Throttle::default();
         let mut report = |p: installer::Progress| {
             #[cfg(target_os = "android")]
             if shown.elapsed() >= std::time::Duration::from_secs(1) {
                 shown = std::time::Instant::now();
                 android_game::install_progress(&p.label, &p.detail, p.fraction.unwrap_or(-1.0));
+            }
+            if !throttle.due(&p) {
+                return;
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let _ = app.emit("install-progress", serde_json::json!({ "id": id, "progress": p }));
@@ -597,6 +616,7 @@ async fn server_job<T: Send + 'static>(
     title: &'static str,
     job: impl FnOnce(&mut dyn FnMut(installer::Progress)) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+    no_games(&app)?;
     #[cfg(target_os = "android")]
     android_game::install_started(title, "Starting");
     #[cfg(target_os = "ios")]
@@ -606,11 +626,15 @@ async fn server_job<T: Send + 'static>(
         let _awake = Awake::new();
         #[cfg(target_os = "android")]
         let mut shown = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        let mut throttle = installer::Throttle::default();
         let mut report = |p: installer::Progress| {
             #[cfg(target_os = "android")]
             if shown.elapsed() >= std::time::Duration::from_secs(1) {
                 shown = std::time::Instant::now();
                 android_game::install_progress(&p.label, &p.detail, p.fraction.unwrap_or(-1.0));
+            }
+            if !throttle.due(&p) {
+                return;
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let _ = app2.emit("install-progress", serde_json::json!({ "id": id, "progress": p }));
@@ -819,6 +843,7 @@ struct GameInstalled {
 /// update-progress.
 #[tauri::command]
 async fn install_game(app: AppHandle, from: Option<String>) -> Result<GameInstalled, String> {
+    no_games(&app)?;
     // Android: the install goes on with the app in the background (InstallService), its progress in
     // a notification, now and then rather than every report
     #[cfg(target_os = "android")]
@@ -833,6 +858,7 @@ async fn install_game(app: AppHandle, from: Option<String>) -> Result<GameInstal
         let run = || -> Result<GameInstalled, String> {
         #[cfg(target_os = "android")]
         let mut shown = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        let mut throttle = installer::Throttle::default();
         let mut report = |p: installer::Progress| {
             #[cfg(target_os = "android")]
             if shown.elapsed() >= std::time::Duration::from_secs(1) {
@@ -840,16 +866,21 @@ async fn install_game(app: AppHandle, from: Option<String>) -> Result<GameInstal
                 let text = if p.detail.is_empty() { format!("Step {} of {}", p.step, p.steps) } else { p.detail.clone() };
                 android_game::install_progress(&p.label, &text, p.fraction.unwrap_or(-1.0));
             }
-            let _ = app.emit("game-files-progress", p);
+            if throttle.due(&p) {
+                let _ = app.emit("game-files-progress", p);
+            }
         };
         let (first, step, steps, downloaded) = match from.filter(|f| !f.is_empty()) {
             Some(dir) => {
                 let first = gamefiles::first_volume(std::path::Path::new(&dir))
-                    .ok_or_else(|| format!("No FINAL FANTASY XI installer in {dir} (FFXIFullSetup_US.part1.exe and its parts)."))?;
+                    .ok_or_else(|| format!("No FINAL FANTASY XI installer in {dir} (FFXI_US.p01 or FFXIFullSetup_US.part1.exe, and its parts)."))?;
                 gamefiles::inspect(&first)?;
                 (first, 1, 4, false)
             }
-            None => (gamefiles::download(&gamefiles::default_download_dir(&root), 9, &mut report)?, 6, 9, true),
+            None => {
+                let (first, took) = gamefiles::download(&gamefiles::default_download_dir(&root), 4, &mut report)?;
+                (first, took + 1, took + 4, true)
+            }
         };
         // a phone has no room to keep the downloaded set beside the game: it goes as it is used
         let consume = downloaded && cfg!(any(target_os = "android", target_os = "ios"));
@@ -888,6 +919,31 @@ async fn install_game(app: AppHandle, from: Option<String>) -> Result<GameInstal
         _ => {}
     }
     result?
+}
+
+/// Whether PlayOnline has a newer game version than the account's install (gameupdate.rs).
+#[tauri::command]
+async fn game_update_check(app: AppHandle, account_id: String) -> Result<gameupdate::Check, String> {
+    let cfg = config::load(&config_dir(&app)?);
+    let account = find_account(&cfg, &account_id)?;
+    tauri::async_runtime::spawn_blocking(move || gameupdate::check(&cfg, &account)).await.map_err(|e| e.to_string())?
+}
+
+/// Updates the account's install from PlayOnline and returns its version. install_cancel stops it.
+#[tauri::command]
+async fn game_update(app: AppHandle, running: State<'_, Arc<Running>>, account_id: String) -> Result<String, String> {
+    if game::is_running(&running) {
+        return Err("Quit FINAL FANTASY XI before updating it.".into());
+    }
+    let cfg = config::load(&config_dir(&app)?);
+    let account = find_account(&cfg, &account_id)?;
+    let running = running.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _preparing = running.prepare();
+        gameupdate::update(&cfg, &account)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// A call from the window to the account provider (docs/provider.md). The provider's own window
@@ -958,6 +1014,38 @@ fn addons_remove(app: AppHandle, kind: String, name: String) -> Result<(), Strin
 #[tauri::command]
 fn addons_enable(app: AppHandle, account: Option<String>, name: String, on: bool) -> Result<(), String> {
     addons::enable(&config_dir(&app)?, account.as_deref(), &name, on)
+}
+
+/// The mods built into the account's game, or None when its client does not list them (mods.rs).
+#[tauri::command]
+async fn mods_list(app: AppHandle, account_id: String) -> Result<Option<Vec<mods::Mod>>, String> {
+    let data = config_dir(&app)?;
+    let cfg = config::load(&data);
+    let account = find_account(&cfg, &account_id)?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let own = paths(&app, &cfg)?.host;
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "android")]
+        return Ok(mods::list_library(&android_game::library_for(&account.game_path)?, &data));
+        #[cfg(target_os = "ios")]
+        return Ok(mods::list_library(&ios_game::library_for(&account.game_path)?, &data));
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let host = game::ensure_client(&cfg, &account)?.unwrap_or(own);
+            Ok(mods::list(&host, &data))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn mods_enable(app: AppHandle, running: State<Arc<Running>>, switches: Vec<mods::Switch>) -> Result<(), String> {
+    // a running game writes its own copy of mods.cfg over this
+    if game::is_running(&running) {
+        return Err("Quit FINAL FANTASY XI before changing its mods.".into());
+    }
+    mods::enable(&config_dir(&app)?, &switches)
 }
 
 /// Shows an installed addon's folder, or its settings folder, in the file manager. The folder is
@@ -1042,8 +1130,40 @@ fn list_dirs(path: String) -> Result<deck::Listing, String> {
 }
 
 #[tauri::command]
-fn stop(running: State<Arc<Running>>) {
-    game::stop(&running);
+fn stop(running: State<Arc<Running>>, account_id: String) {
+    game::stop(&running, &account_id);
+}
+
+/// Whether an account's games can show in one window (wall.rs).
+#[tauri::command]
+async fn wall_supported(app: AppHandle, account_id: String) -> Result<bool, String> {
+    let cfg = config::load(&config_dir(&app)?);
+    let account = find_account(&cfg, &account_id)?;
+    let paths = paths(&app, &cfg)?;
+    tauri::async_runtime::spawn_blocking(move || game::can_share_window(&cfg, &paths, &account)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn wall_state(running: State<Arc<Running>>) -> wall::State {
+    wall::state(&running)
+}
+
+/// Opens the shared window again for the games that are running.
+#[tauri::command]
+fn wall_open(app: AppHandle, running: State<Arc<Running>>) -> Result<(), String> {
+    wall::reopen(&app, &running)
+}
+
+/// A game started again from the shared window did not start: its tile offers Restart again.
+#[tauri::command]
+fn wall_failed(running: State<Arc<Running>>, account_id: String) {
+    running.wall.failed(&account_id);
+}
+
+/// Brings the launcher forward, for a password, a code or an error.
+#[tauri::command]
+fn show_launcher(app: AppHandle) {
+    game::show_window(&app, true);
 }
 
 /// What a build for an iPhone or iPad needs, and the devices this Mac knows (phone.rs).
@@ -1287,9 +1407,47 @@ fn phone_open_link(url: String) -> Result<(), String> {
     phone::open_link(&url)
 }
 
+/// The accounts in the game, for a window that was reloaded.
 #[tauri::command]
-fn is_running(running: State<Arc<Running>>) -> bool {
-    game::is_running(&running)
+fn playing(running: State<Arc<Running>>) -> Vec<String> {
+    game::playing(&running)
+}
+
+/// Whether files in the installs may change: not while a game may be playing from them.
+fn no_games(app: &AppHandle) -> Result<(), String> {
+    if game::is_running(&app.state::<Arc<Running>>()) {
+        return Err("Quit FINAL FANTASY XI before installing game files.".into());
+    }
+    Ok(())
+}
+
+/// True while the launcher must stay open, after saying why: it holds the session of a provider's
+/// account in the game, and answers that game's requests (docs/provider.md, play.line).
+#[cfg(desktop)]
+fn keep_open(app: &AppHandle) -> bool {
+    use tauri_plugin_dialog::DialogExt;
+    let held = app.state::<Arc<Running>>().provider_account().is_some();
+    if held {
+        app.dialog()
+            .message("The launcher keeps your game signed in. Quit the game first.")
+            .title("FINAL FANTASY XI is running")
+            .show(|_| {});
+    }
+    held
+}
+
+/// macOS: the usual menu bar, with a Quit that asks keep_open (the system's own ends the app).
+#[cfg(target_os = "macos")]
+fn menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(own)) = menu.items()?.first() {
+        if let Some(last) = own.items()?.len().checked_sub(1) {
+            own.remove_at(last)?;
+        }
+        own.append(&MenuItem::with_id(app, "quit", "Quit XI on Anything", true, Some("CmdOrCtrl+Q"))?)?;
+    }
+    Ok(menu)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1306,7 +1464,14 @@ pub fn run() {
     if deck::platform().deck && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(menu).on_menu_event(|app, event| {
+        if event.id() == "quit" && !keep_open(app) {
+            app.exit(0);
+        }
+    });
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1331,6 +1496,8 @@ pub fn run() {
             client_status,
             game_files_defaults,
             install_game,
+            game_update_check,
+            game_update,
             install_remove,
             install_locate,
             install_from_url,
@@ -1350,7 +1517,12 @@ pub fn run() {
             list_art,
             portrait_groups,
             stop,
-            is_running,
+            playing,
+            wall_supported,
+            wall_state,
+            wall_open,
+            wall_failed,
+            show_launcher,
             provider_call,
             provider_manifest,
             addons_catalog,
@@ -1359,6 +1531,8 @@ pub fn run() {
             addons_remove,
             addons_enable,
             addons_open_folder,
+            mods_list,
+            mods_enable,
             launcher_update,
             update_launcher,
             platform_info,
@@ -1439,6 +1613,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while starting the launcher")
         .run(|app, event| {
+            #[cfg(desktop)]
+            if let tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { api, .. }, .. } = &event {
+                if keep_open(app) {
+                    api.prevent_close();
+                }
+            }
             // quitting lets the provider sign out first (a session Login kept open)
             if let tauri::RunEvent::Exit = event {
                 let _ = provider::call("signout_all", serde_json::json!({ "wait_ms": 5000 }));

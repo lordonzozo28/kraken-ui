@@ -55,6 +55,7 @@ thread, in parallel. The provider locks what it shares.
   "label": "Example servers",
   "ui": { "html": "...", "css": "...", "js": "..." },
   "extends": ["lsb"],
+  "sessions": "many",
   "game_version_file": "version.dat",
   "companions": ["Extras"]
 }
@@ -63,6 +64,8 @@ thread, in parallel. The provider locks what it shares.
 - `kind` is the account's `kind` in `launcher.json`. The launcher treats it
   as an opaque string. Fields it does not know are kept in the account's
   `ext` map and passed to the provider unchanged.
+- `sessions`: `"many"` when the provider holds a session for each account (see
+  Several games). Left out, it holds one.
 - `ui` is injected into the window (see below).
 - `game_version_file` names the file in a game folder that holds its version
   (phone builds copy it from a device). `companions` lists folders beside the
@@ -81,14 +84,14 @@ All take and return JSON. `account` is the whole account object
 | `account.label` | `{account}` | The server's name for status text, e.g. the Discord line. |
 | `account.needs` | `{account}` | `{password_label, second_password: bool, second_label, otp_prompt, hint}` for the sign-in prompt. `second_password` says the account has a second password (kept under the keychain key `<id>:second`). |
 | `signin` | `{account, secrets}` | `{state, ...}`. Keeps its session open. |
-| `signout` | `{}` | `null`. |
+| `signout` | `{keep}` | `null`. `keep` lists the ids of accounts whose sessions stay. Without it, all end. |
 | `signout_all` | `{wait_ms}` | `null`. Called on quit. |
 | `game.installed` | `{game_path}` | The install's version string, or `null` when the provider cannot tell (the launcher then uses the build it knows). |
 | `game.newest` | `{installed, server}` | `{version, current: bool}`: what is newest, and whether `installed` is up to date. |
 | `game.update` | `{game_path, server}` | `{version}`. Brings the install up to date. Emits `update-progress` events (the shape the window already shows) while it works. |
 | `game.version_file` | `{dir}` | The version string held in a folder of version files, or `null`. Phone builds read a phone's copy this way. |
 | `game.changed_since` | `{game_path, since}` | `[[relative_path, size], ...]`: the files that changed after version `since`. Phone sync uses it. |
-| `play.begin` | `{account, secrets}` | `null`. Runs first: sign in, update the install. Emits `state` events (see Events) for the status line. |
+| `play.begin` | `{account, secrets, check_only}` | `null`. Runs first: sign in, update the install. With `check_only` it fails instead of updating, and says what to do: the files belong to a phone app, or another game may be playing from them. Emits `state` events (see Events) for the status line. |
 | `play.prepare` | `{account, host_version, mobile}` | `{args: [..], env: {..}, stdin: bool}`: host64's extra arguments and environment, after the client is ready. `stdin: true` gives host64 a stdin pipe for `play.line` replies. |
 | `play.line` | `{account_id, line}` | `{reply}` or `null`. One host64 output line; a `reply` is written to host64's stdin. |
 | `play.exited` | `{account, code}` | `null`. |
@@ -98,6 +101,23 @@ All take and return JSON. `account` is the whole account object
 
 `play.line` carries every stdout line. The provider ignores the ones it
 does not own.
+
+## Several games
+
+The launcher can run a game for each account. `play.begin` and
+`play.prepare` never run for two accounts at once. While a provider's
+account plays, the launcher does not quit.
+
+With `"sessions": "many"`, each account's session is its own. `play.line`
+and `play.exited` may come for one account while another signs in. Before a
+sign-in the launcher calls `signout`, and keeps the accounts in the game.
+`leave()` must keep them too (`xi.playing()`).
+
+A provider with one session has one account in the game at most, beside any
+number of LandSandBoat ones. While it plays, the launcher keeps that session:
+
+- No `signin` for another account and no `leave()`.
+- None of the `lsb.*` hooks. The launcher signs those accounts in itself.
 
 ## Extending LandSandBoat accounts
 
@@ -135,6 +155,7 @@ xi.on(event, fn)          // provider events (provider-event)
 xi.toast(msg, opts)
 xi.accounts()             // current accounts
 xi.selected()             // the selected account, or null
+xi.playing()              // ids of the accounts in the game
 xi.phase()                // "select", "busy" or "ready"
 xi.saveAccount(a)         // replace one account and save
 xi.render()               // redraw the launcher

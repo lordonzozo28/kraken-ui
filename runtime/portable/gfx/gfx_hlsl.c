@@ -136,6 +136,8 @@ static void emit_vout(Sb *b, const GfxVsKey *k)
 				"");
 	for (int i = 0; i < k->ntex; ++i)
 		sb_printf(b, "  float4 t%d : TEXCOORD%d;\n", i, i);
+	if (k->water)
+		sb_printf(b, "  float3 pv : VIEWPOS;\n");
 	sb_printf(b, "  float fog : FOG;\n  float ez : EZ;\n};\n");
 }
 
@@ -413,6 +415,8 @@ static void emit_ff_vs(Sb *b, const GfxVsKey *k)
 			     "  o.ez = pe.z;\n");
 	}
 	emit_fixup(b);
+	if (k->water)
+		sb_printf(b, "  o.pv = pe;\n");
 	int need_normal = k->lighting || 0;
 	for (int i = 0; i < k->ntex; ++i)
 		need_normal |= (k->tci[i] >> 4) == 1 || (k->tci[i] >> 4) == 3;
@@ -672,6 +676,85 @@ static void emit_fs_signature(Sb *b, const GfxVsKey *vk)
 	}
 }
 
+/*
+ * The back end's water (GfxFsKey.water), as in gfx_msl.c's WATER_MSL and
+ * emit_water. Their comments explain each step. Direct3D 12 only: wt holds the
+ * heap slots of the copied scene, its depth and a linear-clamp sampler.
+ */
+static const char WATER_HLSL[] =
+	"struct WU { float4x4 iv, view; float4 zp, hand, size, sun, suncol, sky, p, p2; };\n"
+	"cbuffer WB : register(b3) { WU wu; uint4 wt; };\n"
+	"float water_z(float d) {\n"
+	"  d = (d - wu.zp.z) / max(wu.zp.w - wu.zp.z, 1e-6);\n"
+	"  if (d >= 0.999999) return 0.0;\n"
+	"  float z = wu.zp.y / (d * wu.hand.x - wu.zp.x);\n"
+	"  return z * wu.hand.x > 0.0 ? z : 0.0;\n"
+	"}\n"
+	"float water_thick(float2 px, float zw) {\n"
+	"  float zs = water_z(tx2[wt.y].Load(int3(int2(clamp(px, 0.0, wu.size.xy - 1.0)), 0)).r);\n"
+	"  return zs == 0.0 ? 1e4 : (zs - zw) * wu.hand.x;\n"
+	"}\n"
+	"float3 water_waves(float2 q) {\n"
+	"  const float2 dir[4] = { float2(0.96, 0.29), float2(-0.37, 0.93), float2(0.75, -0.66), float2(-0.98, -0.2) };\n"
+	"  const float4 f = float4(1.0, 1.7, 2.9, 4.3), a = float4(0.5, 0.3, 0.18, 0.1), v = float4(1.1, 1.5, 2.0, 2.6);\n"
+	"  float3 r = float3(0.0, 0.0, 0.0);\n"
+	"  for (int i = 0; i < 4; ++i) {\n"
+	"    float k = f[i] * wu.p.w, ph = dot(dir[i], q) * k + wu.hand.y * v[i];\n"
+	"    r += float3(a[i] * sin(ph), a[i] * k * cos(ph) * dir[i]);\n"
+	"  }\n"
+	"  return r;\n"
+	"}\n"
+	"float water_noise(float2 p) {\n"
+	"  float2 i = floor(p), f = frac(p), k = float2(127.1, 311.7);\n"
+	"  f = f * f * (3.0 - 2.0 * f);\n"
+	"  float4 h = frac(sin(float4(dot(i, k), dot(i + float2(1, 0), k), dot(i + float2(0, 1), k), dot(i + float2(1, 1), k))) * 43758.5453);\n"
+	"  return lerp(lerp(h.x, h.y, f.x), lerp(h.z, h.w, f.x), f.y);\n"
+	"}\n";
+
+/* Water over col, the game's fogged color. */
+static void emit_water(Sb *b, const GfxFsKey *k, const char *col)
+{
+	sb_printf(
+		b,
+		"  {\n  float wfog = %s;\n  float2 px = vin.pos.xy;\n  float zw = vin.ez;\n"
+		"  float thick0 = water_thick(px, zw);\n  float soft = smoothstep(0.0, wu.p.y, thick0);\n",
+		k->fog ? "f" : "1.0");
+	if (k->water != 1) {
+		sb_printf(b, "  %s%s *= soft;\n  }\n", col,
+			  k->water == 3 ? "" : ".a");
+		return;
+	}
+	sb_printf(
+		b,
+		"  float3 pw = mul(wu.iv, float4(vin.pv, 1.0)).xyz;\n"
+		"  float3 V = normalize(mul(wu.iv, float4(0.0, 0.0, 0.0, 1.0)).xyz - pw);\n"
+		"  float3 Ng = cross(ddx(pw), ddy(pw));\n"
+		"  Ng = dot(Ng, Ng) > 1e-12 ? normalize(Ng) : wu.p2.xyz;\n"
+		"  if (dot(Ng, V) < 0.0) Ng = -Ng;\n"
+		"  float3 wv = water_waves(pw.xz);\n"
+		"  float3 G = float3(wv.y, 0.0, wv.z) * (wu.p.z * saturate(1.0 - abs(zw) / 150.0));\n"
+		"  float3 N = normalize(Ng - (G - dot(G, Ng) * Ng));\n"
+		"  float2 bend = mul(wu.view, float4(N - Ng, 0.0)).xy * float2(1.0, -1.0);\n"
+		"  float2 pr = px + bend * (wu.hand.z * wu.size.y * saturate(thick0 * 0.5));\n"
+		"  float thick = water_thick(pr, zw);\n"
+		"  if (thick < 0.0) { pr = px; thick = thick0; }\n"
+		"  float3 behind = tx2[wt.x].SampleLevel(smp[wt.z], pr * wu.size.zw, 0).rgb;\n"
+		"  float deep = 1.0 - exp(-max(thick, 0.0) / max(wu.p.x, 1e-3));\n"
+		"  float3 c = lerp(behind, %s.rgb, saturate(max(%s.a, deep)));\n"
+		"  float fres = 0.02 + 0.98 * pow(1.0 - saturate(dot(N, V)), 5.0);\n"
+		"  float3 R = reflect(-V, N);\n"
+		"  float hz = 1.0 - saturate(abs(dot(R, wu.p2.xyz)));\n"
+		"  c = lerp(c, lerp(wu.sky.rgb, wu.sky.rgb * 1.15 + 0.04, hz * hz), fres * wu.sky.a);\n"
+		"  float3 H = normalize(wu.sun.xyz + V);\n"
+		"  c += wu.suncol.rgb * (pow(saturate(dot(N, H)), 300.0) * wu.suncol.a * wu.sun.w * saturate(dot(Ng, wu.sun.xyz) * 4.0) * wfog);\n"
+		"  float edge = 1.0 - smoothstep(0.0, wu.p2.w, thick0);\n"
+		"  float n = water_noise(pw.xz * 1.7 + float2(wu.hand.y * 0.3, 0.0)) * 0.6 + water_noise(pw.xz * 4.1 - wu.hand.y * 0.5) * 0.4;\n"
+		"  float foam = saturate(edge * edge * wu.hand.w * smoothstep(0.35, 0.75, n + edge * 0.4)) * wfog;\n"
+		"  c = lerp(c, lerp(%s.rgb, float3(1.0, 1.0, 1.0), 0.75), foam);\n"
+		"  %s = float4(c, soft);\n  }\n",
+		col, col, col, col);
+}
+
 static void emit_fs_tail(Sb *b, const GfxFsKey *k, const char *col)
 {
 	if (k->alpha_func && k->alpha_func != 8) {
@@ -696,6 +779,8 @@ static void emit_fs_tail(Sb *b, const GfxFsKey *k, const char *col)
 		sb_printf(b, "  %s.rgb = lerp(u.fogcolor.rgb, %s.rgb, f);\n",
 			  col, col);
 	}
+	if (k->water)
+		emit_water(b, k, col);
 	sb_printf(b, "  return %s;\n}\n", col);
 }
 
@@ -763,6 +848,8 @@ char *gfx_hlsl_generate(const GfxVsKey *vk, const GfxFsKey *fk,
 
 	sb_printf(&b, "%s%s", PRELUDE, slots ? BIND_SLOTS : BIND_HEAP);
 	emit_vout(&b, vk);
+	if (fk->water)
+		sb_printf(&b, "%s", WATER_HLSL);
 	if (vk->prog) {
 		if (!gfx_hlsl_vs1(&b, vk, vs_tokens))
 			goto fail;

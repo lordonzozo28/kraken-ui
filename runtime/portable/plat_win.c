@@ -319,6 +319,24 @@ int plat_file_flush(PlatFile *f)
 	return FlushFileBuffers(f->h) != 0;
 }
 
+int plat_file_lock(PlatFile *f)
+{
+#if PLAT_MANY_GAMES
+	/* One byte past any data: a lock here stops reads and writes too. */
+	OVERLAPPED at = { .OffsetHigh = 0x7FFFFFFF };
+
+	if (LockFileEx(f->h,
+		       LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+		       1, 0, &at))
+		return 1;
+	return GetLastError() != ERROR_LOCK_VIOLATION &&
+	       GetLastError() != ERROR_IO_PENDING;
+#else
+	(void)f;
+	return 1;
+#endif
+}
+
 void plat_file_close(PlatFile *f)
 {
 	CloseHandle(f->h);

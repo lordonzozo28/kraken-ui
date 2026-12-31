@@ -159,6 +159,8 @@ static int g_muted =
 static float g_hush =
 	1.0f; /* the front end's, for a while (iPhone: 0 under the login cover), never kept */
 
+static int g_wall_mute; /* dsound_mute: for a while, never kept */
+
 static float out_gain(void)
 {
 	return dsound_muted() ? 0.0f : g_gain * g_hush;
@@ -664,6 +666,15 @@ static int audio_open_direct(void)
 }
 
 #endif
+void dsound_mute(int on)
+{
+	if (on == g_wall_mute)
+		return;
+	g_wall_mute = on;
+	if (g_stream)
+		SDL_SetAudioStreamGain(g_stream, out_gain());
+}
+
 static int audio_open(void)
 {
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
@@ -1833,7 +1844,7 @@ int dsound_muted(void)
 		}
 		g_muted = m != 0;
 	}
-	return g_muted;
+	return g_muted || g_wall_mute;
 }
 
 void dsound_set_muted(int muted)

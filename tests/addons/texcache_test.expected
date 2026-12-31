@@ -132,3 +132,43 @@
 [texcache] texcache.pack: 524648 bytes and 524632 more pass 1048576: started over
 [texcache] wrote 8 surfaces, 524288 bytes; the pack is 524648 bytes
 [pack] 524648 bytes
+--- one game alone
+[harness] d3dx_load dxt3 256x256 from 256x256 seed 1: 00000000, 65536 bytes, f5ce9559
+[harness] d3dx_load dxt3 128x128 from 256x256 seed 2: 00000000, 16384 bytes, 15075a1e
+[harness] d3dx_load dxt1 64x64 from 64x64 seed 3: 00000000, 2048 bytes, f9e2083f
+[harness] d3dx_load argb 64x32 from 64x32 seed 4: 00000000, 8192 bytes, 6904c3f0
+[harness] d3dx_load rgb565 32x32 from 64x64 seed 5: 00000000, 2048 bytes, 37a46f9a
+[harness] d3dx_load dxt3 256x256 from 256x256 seed 1: 00000000, 65536 bytes, f5ce9559
+[texcache] 1 hits, 5 misses, 0 damaged, 0 passed
+[texcache] wrote 5 surfaces, 94208 bytes; the pack is 94448 bytes
+[pack] 94448 bytes
+--- a second game, while the first runs: a pack of its own
+[harness] d3dx_load dxt3 256x256 from 256x256 seed 1: 00000000, 65536 bytes, f5ce9559
+[harness] d3dx_load dxt3 128x128 from 256x256 seed 2: 00000000, 16384 bytes, 15075a1e
+[harness] d3dx_load dxt1 64x64 from 64x64 seed 3: 00000000, 2048 bytes, f9e2083f
+[harness] d3dx_load argb 64x32 from 64x32 seed 4: 00000000, 8192 bytes, 6904c3f0
+[harness] d3dx_load rgb565 32x32 from 64x64 seed 5: 00000000, 2048 bytes, 37a46f9a
+[harness] d3dx_load dxt3 256x256 from 256x256 seed 1: 00000000, 65536 bytes, f5ce9559
+[texcache] 1 hits, 5 misses, 0 damaged, 0 passed
+[texcache] wrote 5 surfaces, 94208 bytes; the pack is 94448 bytes
+[pack] 94448 bytes
+--- a third start: the second pack, free again
+[texcache] texcache.2.pack: 5 surfaces, 94448 bytes
+[harness] d3dx_load dxt3 256x256 from 256x256 seed 1: 00000000, 65536 bytes, f5ce9559
+[harness] d3dx_load dxt3 128x128 from 256x256 seed 2: 00000000, 16384 bytes, 15075a1e
+[harness] d3dx_load dxt1 64x64 from 64x64 seed 3: 00000000, 2048 bytes, f9e2083f
+[harness] d3dx_load argb 64x32 from 64x32 seed 4: 00000000, 8192 bytes, 6904c3f0
+[harness] d3dx_load rgb565 32x32 from 64x64 seed 5: 00000000, 2048 bytes, 37a46f9a
+[harness] d3dx_load dxt3 256x256 from 256x256 seed 1: 00000000, 65536 bytes, f5ce9559
+[texcache] 6 hits, 0 misses, 0 damaged, 0 passed
+[pack] 94448 bytes
+--- the first game killed: its pack is free, and whole
+[texcache] texcache.pack: 5 surfaces, 94448 bytes
+[harness] d3dx_load dxt3 256x256 from 256x256 seed 1: 00000000, 65536 bytes, f5ce9559
+[harness] d3dx_load dxt3 128x128 from 256x256 seed 2: 00000000, 16384 bytes, 15075a1e
+[harness] d3dx_load dxt1 64x64 from 64x64 seed 3: 00000000, 2048 bytes, f9e2083f
+[harness] d3dx_load argb 64x32 from 64x32 seed 4: 00000000, 8192 bytes, 6904c3f0
+[harness] d3dx_load rgb565 32x32 from 64x64 seed 5: 00000000, 2048 bytes, 37a46f9a
+[harness] d3dx_load dxt3 256x256 from 256x256 seed 1: 00000000, 65536 bytes, f5ce9559
+[texcache] 6 hits, 0 misses, 0 damaged, 0 passed
+[pack] 94448 bytes

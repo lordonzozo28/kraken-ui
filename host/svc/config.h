@@ -25,25 +25,24 @@ int config_set_int(const char *section, const char *key, int value);
 int config_set_float(const char *section, const char *key, float value);
 
 /*
- * A setting shown on a Config page: one button per choice, under a header
- * of the page's. The value lives in mods.cfg as [section] key. Add rows in
- * a mod's setup: the pages take them as they are first built. r must
- * outlive the program.
+ * A setting shown in a mod's settings window: one button per choice, or a
+ * slider when nopt is 0. The value lives in mods.cfg as [section] key, and
+ * section is the mod's name. Add rows in the mod's setup. r must outlive
+ * the program.
  */
 struct config_row {
-	const char *page; /* the page's title: "Interface", "Display" ... */
-	const char *group; /* its header there, added if the page has none */
 	const char *label;
 	const char *section, *key;
-	int nopt; /* 2 to 5 */
+	int nopt; /* 2 to 5, or 0 for a slider */
 	const char *opt[5];
 	float val[5];
 	float dflt;
 	const char *help;
 	void (*changed)(float v); /* or NULL */
+	float lo, hi; /* a slider's ends */
 };
 
-/* 0, or -1 if the list is full. */
+/* 0, or -1 if the list is full. Adding the same row twice does nothing. */
 int config_row_add(const struct config_row *r);
 int config_rows(void);
 const struct config_row *config_row(int i);

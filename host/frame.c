@@ -57,6 +57,7 @@
 #include "addons/addons.h"
 #include "svc/game.h"
 #include "svc/packets.h"
+#include "svc/xi.h"
 #include "build.h"
 #include "frametrace.h"
 #include "../runtime/portable/gfx.h"
@@ -233,6 +234,12 @@ const char *frame_login_status(const char **name)
 struct sim_clock frame_sim;
 static struct group_clock g_group;
 
+#if defined(XI_GFX_NULL) && defined(FFXI_WRAP_GROUND_SWEEP) && \
+	defined(FFXI_WRAP_ATTACHMENT_OFFSET)
+#define HAVE_MOVEMENT 1
+#include "movement.inc"
+#endif
+
 static int g_on; /* the host supplies this frame's delta */
 static int
 	g_menus30; /* this frame: out of the world at the player's 60 fps or uncapped, kept to the menus' 30 fps pace */
@@ -285,8 +292,8 @@ static struct {
 
 /*
  * Waits until when on the game's thread. It drops the guest lock like the
- * game's Sleep, so the network runs. It sleeps to within 2 ms, then spins
- * the rest. Returns the clock after it; *woke is the clock after the sleep.
+ * game's Sleep, so the network runs. Returns the clock after the wait.
+ * *woke is the clock after the sleep, before the final spin.
  */
 static uint64_t wait_until(uint64_t when, uint64_t now, uint64_t *woke)
 {
@@ -295,10 +302,27 @@ static uint64_t wait_until(uint64_t when, uint64_t now, uint64_t *woke)
 	gfx_cpu_enter(GFX_CPU_PACE);
 	if (held)
 		gt_unlock();
+#ifdef XI_GFX_NULL
+	/*
+	 * At 300 frames a second the display's 2 ms spin can cost most
+	 * of a core. Leave only the usual Linux timer slack and wakeup.
+	 */
+	now = rt_monotonic_ns();
+	if (when > now + 60000ull) {
+		plat_sleep_us((uint32_t)((when - now - 60000ull) / 1000));
+		now = rt_monotonic_ns();
+	}
+#elif defined(PLAT_FRAME_TIMER)
+	if (when > now + 100000ull) {
+		plat_frame_sleep_until(when - 100000ull);
+		now = rt_monotonic_ns();
+	}
+#else
 	while (when > now + 2000000ull) {
 		plat_sleep_ms((uint32_t)((when - now) / 1000000ull) - 1);
 		now = rt_monotonic_ns();
 	}
+#endif
 	*woke = now;
 	while ((now = rt_monotonic_ns()) < when)
 		plat_pause();
@@ -357,6 +381,22 @@ static void seen_report(void)
 	memset(g_seen, 0, sizeof g_seen);
 }
 
+#ifdef FFXI_WII
+#include "catch_up.h"
+
+static int catch_up_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("FFXI_CATCHUP");
+
+		on = !e || strcmp(e, "0") != 0;
+	}
+	return on;
+}
+#endif
+
 static void steady_delta(uint64_t now, double dt)
 {
 	if (dt > 20.0)
@@ -395,6 +435,13 @@ static void steady_delta(uint64_t now, double dt)
 		/* the display's time; the steady delta starts from it again */
 		dt = g_aim.dt;
 		world = wall - dt;
+#ifdef FFXI_WII
+	} else if (catch_up_on()) {
+		double owed = wall - world;
+
+		dt = catch_up_step(median, &owed);
+		world = wall - owed - dt;
+#endif
 	} else if (dt <= median * 1.5) {
 		/*
 		 * A dropped frame (1.5 times the usual length) moves the world
@@ -1453,6 +1500,13 @@ void frame_setup(void)
 		 !strcmp(s, "orig")  ? MODE_ORIG :
 				       MODE_SPLIT;
 	sim_setup();
+#if HAVE_MOVEMENT
+	s = getenv("FFXI_HEADLESS_NATIVE_MOVEMENT");
+	if (frame_sim.fps && (!s || strcmp(s, "0"))) {
+		rt_wrap_ground_sweep = ground_sweep;
+		rt_wrap_attachment_offset = attachment_offset;
+	}
+#endif
 	s = getenv("FFXI_GROUP_CLOCK_FD");
 	if (s && *s) {
 		group_open(&g_group, s, frame_sim.fps);
@@ -1600,10 +1654,12 @@ void frame_motion(float pos[3], float cam[6])
 		 c = game ? rd32(game + 0x50) : 0;
 	memset(pos, 0, 3 * sizeof(*pos));
 	memset(cam, 0, 6 * sizeof(*cam));
-	if (e)
-		xi_game_rd(e + 4, pos, 3 * sizeof(*pos));
-	if (c)
-		xi_game_rd(c + 0x44, cam, 6 * sizeof(*cam));
+	for (uint32_t i = 0; e && i < 3; ++i)
+		pos[i] = rdf32(e + 4 + 4 * i);
+	if (c && !xi_mapped(c + 0x44, 6 * sizeof(*cam)))
+		c = 0;
+	for (uint32_t i = 0; c && i < 6; ++i)
+		cam[i] = rdf32(c + 0x44 + 4 * i);
 }
 
 /*
@@ -1632,6 +1688,10 @@ static void motion_log(void)
 		p[1], p[2], c[0], c[1], c[2], c[3], c[4], c[5], g_whole);
 	fflush(f);
 }
+
+#ifdef FFXI_WII
+#include "snap_log.h"
+#endif
 
 /* The refresh rate of the window's display, asked once a second. */
 static double display_hz(uint64_t now)
@@ -1869,6 +1929,9 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 		   int world)
 {
 	motion_log();
+#ifdef FFXI_WII
+	snap_log();
+#endif
 	g_menus30 = menus30, g_unpaced = unpaced;
 	if (g_env_limit)
 		limit = g_env_limit;
@@ -1882,6 +1945,11 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 			limit = 600;
 	}
 #endif
+#ifdef FFXI_WII
+	/* Login and FFXI_FPS_LIMIT can both request a higher rate. */
+	if (!limit || limit > 30)
+		limit = 30;
+#endif
 	if (limit != g_limit)
 		g_limit = limit, g_next = 0;
 #if HAVE_FRAME
@@ -1892,18 +1960,21 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 		g_net_due = 0,
 		g_net_ms =
 			0; /* (a tick held back then would give the next uncapped stretch its milliseconds) */
+#ifdef FFXI_WII
+		rt_log("[recomp] frame: Wii limit %u fps\n", g_limit);
+#else
 		rt_log("[recomp] frame: %s\n",
 		       !g_on ? "the game's own pacing" :
 		       frame_sim.fps && world ?
 			       "fixed simulation steps" :
 			       "uncapped, the world at the wall clock's speed");
+#endif
 	}
 #endif
 	uint64_t now = rt_monotonic_ns();
 	struct pace_present p = { 0 };
 	struct pace_stats stats;
 	int aimed = g_aimed;
-	double hz;
 
 	g_aimed = 0;
 #if HAVE_FRAME
@@ -1926,10 +1997,16 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 		pace_present(now, now, &p);
 		g_next = 0;
 	} else {
+#ifdef FFXI_WII
+		/* The cap also applies before the game clock is available. */
+		limit_frame(now);
+#else
 		/* vsync already holds a cap at or over the display's rate */
-		hz = g_pace_on ? pace_hz(now) : 0.0;
+		double hz = g_pace_on ? pace_hz(now) : 0.0;
+
 		if (g_on && g_limit && (!hz || g_limit < hz * 0.99))
 			limit_frame(now);
+#endif
 		if (g_pace_on)
 			pace_present(now, rt_monotonic_ns(), &p);
 	}

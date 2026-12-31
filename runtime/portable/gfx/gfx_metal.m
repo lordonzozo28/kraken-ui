@@ -54,6 +54,7 @@
 
 #include "../cachedir.h"
 #include "../gfx.h"
+#include "../recfile.h"
 #include "gfx_fx.h"
 #include "gfx_key.h"
 #include "gfx_msl.h"
@@ -186,6 +187,7 @@ static id<MTLDevice> made(int kind, const char *what)
 }
 static id<MTLCommandQueue> g_queue;
 static CAMetalLayer *g_layer;
+const struct gfx_share *gfx_share;
 static SDL_MetalView g_view;
 static int g_bc; /* the GPU samples BC (DXT): every Mac, and M-series iPads */
 static struct {
@@ -2059,11 +2061,7 @@ static void record_job(const PipeJob *j)
 	if (j->nps)
 		memcpy(w, j->ps, 4u * j->nps);
 	dispatch_async(g_pipe_file_queue, ^{
-		FILE *f = fopen(g_pipe_cache, "ab");
-		if (f) {
-			fwrite(rec, 1, n, f);
-			fclose(f);
-		}
+		recfile_append(g_pipe_cache, rec, n);
 		free(rec);
 	});
 }
@@ -2111,34 +2109,26 @@ static void queue_job(const PipeKey *k, const uint32_t *vs, uint32_t nvs,
 static void prewarm_pipelines(void)
 {
 	char path[900];
-	if (!cache_dir(path, sizeof path))
+	struct pipe_rec r;
+	size_t size, at = 0;
+	uint32_t n = 0;
+
+	if (!cache_dir(path, sizeof(path)))
 		return;
-	snprintf(g_pipe_cache, sizeof g_pipe_cache, "%s/pipelines.v1", path);
-	FILE *f = fopen(g_pipe_cache, "rb");
-	if (!f)
-		return;
-	uint32_t n = 0, hdr[2];
-	while (fread(hdr, 4, 2, f) == 2 && hdr[0] == PIPE_MAGIC &&
-	       hdr[1] == sizeof(PipeKey)) {
+	snprintf(g_pipe_cache, sizeof(g_pipe_cache), "%s/pipelines.v1", path);
+	uint8_t *recs = recfile_load(g_pipe_cache, pipe_rec_size, &size);
+
+	while (pipe_rec_next(recs, size, &at, PIPE_MAGIC, sizeof(PipeKey),
+			     &r)) {
 		PipeKey k;
-		uint32_t nvs = 0, nps = 0, *vs = NULL, *ps = NULL;
-		int ok = fread(&k, sizeof k, 1, f) == 1 &&
-			 fread(&nvs, 4, 1, f) == 1 && nvs <= 65536;
-		if (ok && nvs)
-			vs = (uint32_t *)malloc(4u * nvs),
-			ok = fread(vs, 4, nvs, f) == nvs;
-		ok = ok && fread(&nps, 4, 1, f) == 1 && nps <= 65536;
-		if (ok && nps)
-			ps = (uint32_t *)malloc(4u * nps),
-			ok = fread(ps, 4, nps, f) == nps;
-		if (ok)
-			queue_job(&k, vs, nvs, ps, nps, 0), n++;
-		free(vs);
-		free(ps);
-		if (!ok)
-			break;
+
+		memcpy(&k, r.key, sizeof(k));
+		queue_job(&k, r.vs, r.nvs, r.ps, r.nps, 0);
+		n++;
 	}
-	fclose(f);
+	free(recs);
+	if (!n)
+		return;
 	fprintf(stderr,
 		"[recomp] gfx: building %u pipelines from %s in the background\n",
 		n, g_pipe_cache);
@@ -7758,20 +7748,30 @@ static void scene_pipe_start(ScenePipe *e, MTLRenderPipelineDescriptor *pd,
 
 #define SCENE_PIPE_MAGIC 0x314E4353u /* "SCN1" */
 
+struct scene_rec {
+	uint32_t magic, kind;
+	uint64_t key;
+};
+
+static size_t scene_rec_size(const uint8_t *p, size_t n)
+{
+	struct scene_rec r;
+
+	if (n < sizeof(r))
+		return 0;
+	memcpy(&r, p, sizeof(r));
+	return r.magic == SCENE_PIPE_MAGIC ? sizeof(r) : 0;
+}
+
 /* Add a key to the file, to be built at the next start-up. */
 static void scene_pipe_record(uint32_t kind, uint64_t key)
 {
 	if (!g_scene_pipe_file[0] || scene_pipe_sync())
 		return;
 	dispatch_async(g_pipe_file_queue, ^{
-		FILE *f = fopen(g_scene_pipe_file, "ab");
-		uint32_t h[2] = { SCENE_PIPE_MAGIC, kind };
+		struct scene_rec rec = { SCENE_PIPE_MAGIC, kind, key };
 
-		if (!f)
-			return;
-		fwrite(h, 4, 2, f);
-		fwrite(&key, 8, 1, f);
-		fclose(f);
+		recfile_append(g_scene_pipe_file, &rec, sizeof(rec));
 	});
 }
 
@@ -7784,25 +7784,26 @@ static id<MTLRenderPipelineState> chars_pipe(uint64_t key, int record);
 static void scene_pipes_prewarm(void)
 {
 	char path[900];
-	uint32_t h[2], n = 0;
-	uint64_t key;
-	FILE *f;
+	struct scene_rec r;
+	uint32_t n = 0;
+	size_t size;
 
 	if (scene_pipe_sync() || !cache_dir(path, sizeof path))
 		return;
 	snprintf(g_scene_pipe_file, sizeof g_scene_pipe_file,
 		 "%s/scene_pipelines.v1", path);
-	f = fopen(g_scene_pipe_file, "rb");
-	if (!f)
+	uint8_t *recs = recfile_load(g_scene_pipe_file, scene_rec_size, &size);
+
+	if (!recs)
 		return;
-	while (fread(h, 4, 2, f) == 2 && h[0] == SCENE_PIPE_MAGIC &&
-	       h[1] <= 1 && fread(&key, 8, 1, f) == 1) {
-		if (h[1] == 0 && world_init())
-			world_pipe(key, 0), n++;
-		else if (h[1] == 1 && chars_init())
-			chars_pipe(key, 0), n++;
+	for (size_t at = 0; at < size; at += sizeof(r)) {
+		memcpy(&r, recs + at, sizeof(r));
+		if (r.kind == 0 && world_init())
+			world_pipe(r.key, 0), n++;
+		else if (r.kind == 1 && chars_init())
+			chars_pipe(r.key, 0), n++;
 	}
-	fclose(f);
+	free(recs);
 	fprintf(stderr,
 		"[recomp] gfx: building %u scene renderer pipelines in the background\n",
 		n);
@@ -8311,6 +8312,81 @@ void gfx_set_weather(int weather)
  * Keep a zone batch's opaque items and world matrices for lamp_zone_cubes at
  * the frame's end. A frame draws the zone in several batches.
  */
+/*
+ * The sun's or moon's light as the scene renderer lit the zone. The game's own
+ * draws give it only for some views.
+ */
+struct zone_light {
+	float col[3], amb[3], dir[4]; /* dir[3] 1 with a sun or moon up */
+};
+static struct {
+	struct zone_light l;
+	uint64_t at; /* the frame it is from */
+	/* this frame's lights so far, and how many instances each lit */
+	struct zone_light seen[8];
+	uint32_t count[8], n, best;
+} g_zl;
+
+/*
+ * Counts the lights of one of this frame's zone batches. Each part of a zone
+ * has its own (a roofed part none), and which parts are drawn depends on the
+ * view, so the zone's light is the one most of the frame's instances use.
+ */
+static void zone_light(const GfxWorldFrame *f)
+{
+	if (g_zl.at != g_serial) {
+		g_zl.n = 0;
+		g_zl.best = 0;
+	}
+	for (uint32_t i = 0; i < f->ninst; ++i) {
+		const GfxWorldInst *w = &f->inst[i];
+		struct zone_light l;
+		uint32_t k = 0;
+
+		memcpy(l.col, w->sun_col, sizeof(l.col));
+		memcpy(l.amb, w->ambient, sizeof(l.amb));
+		memcpy(l.dir, w->sun_dir, sizeof(l.dir));
+		while (k < g_zl.n && memcmp(&g_zl.seen[k], &l, sizeof(l)))
+			++k;
+		if (k == g_zl.n) {
+			if (k == 8)
+				continue;
+			g_zl.seen[k] = l;
+			g_zl.count[k] = 0;
+			g_zl.n++;
+		}
+		if (++g_zl.count[k] > g_zl.count[g_zl.best])
+			g_zl.best = k;
+	}
+	if (g_zl.n) {
+		g_zl.l = g_zl.seen[g_zl.best];
+		g_zl.at = g_serial;
+	}
+}
+
+/* Whether the scene renderer drew the zone lately. */
+static int zone_lit(void)
+{
+	return g_zl.at && g_zl.at + 2 >= g_serial;
+}
+
+/*
+ * The sun's or moon's color for the effects, or NULL when there is none, and
+ * the ambient light with it. The zone's own when it was drawn lately: a draw of
+ * the moon just outside the view brings a light of its own.
+ */
+static const float *scene_sun(const GfxScene *s, const float **amb)
+{
+	if (zone_lit()) {
+		if (amb)
+			*amb = g_zl.l.amb;
+		return g_zl.l.dir[3] > 0.0f ? g_zl.l.col : NULL;
+	}
+	if (amb)
+		*amb = s->ambient;
+	return s->sun_dir[3] != 0.0f ? s->sun_color : NULL;
+}
+
 static void lamp_zone_collect(const GfxWorldFrame *f)
 {
 	if (g_fxs.scene_lamp_zone <= 0.0f || g_fxs.scene_lamp_shadows <= 0.0f ||
@@ -8531,6 +8607,7 @@ static int world_draw(const GfxWorldFrame *f)
 		if (gfx_tracing && (ao || isnan(gfx_trace.scene.ao_bound)))
 			gfx_trace.scene.ao_bound = (float)ao;
 		int spec = spec_bind(g_enc, shadow && pixel);
+		zone_light(f);
 		int lamps = pixel && lamps_bind(g_enc, f->view, f->proj, fa.vp);
 		float lod_bias = rt_upscaled() ? g_up.bias : 0.0f;
 		if (lamps)
@@ -10130,9 +10207,16 @@ static const char POST_MSL[] =
 	"  dist = sky ? u.cam.w : min(l, u.cam.w);\n"
 	"  return v / max(l, 1e-4);\n"
 	"}\n"
-	"// the ray to the surface (or as far as the rays go): steps spread as the square of their order, the first by this pixel's jitter (a 4x4 Bayer\n"
-	"// order turned a golden ratio each frame); the light in-scattered, each step lit where the cascades see the sun\n"
-	"struct SMO { float4 c [[color(0)]]; float t [[color(1)]]; };\n" /* the in-scatter and distance; what gets through */
+	"static float su_phase(float g, float mu) {\n"
+	"  float d = max(1.0 + g * g - 2.0 * g * mu, 1e-4);\n"
+	"  return min(0.25 * (1.0 - g * g) / pow(d, 1.5), 1.0);\n"
+	"}\n"
+	/*
+	 * The sky and far walls share the same distance at the fog limit.
+	 * With the volume on, keep shafts in alpha and full fog in RGB.
+	 * The scene depth picks between them at full resolution.
+	 */
+	"struct SMO { float4 c [[color(0)]]; float2 td [[color(1)]]; };\n"
 	"fragment SMO shaft_march(PV in [[stage_in]], constant SU& u [[buffer(0)]], depth2d<float> dt [[texture(0)]],\n"
 	"                            depth2d_array<float> sm [[texture(1)]], const device SL* LS [[buffer(1)]],\n"
 	"                            const device ushort* TL [[buffer(2)]]) {\n"
@@ -10149,9 +10233,9 @@ static const char POST_MSL[] =
 	"  int n = int(u.p.z);\n"
 	"  float g = u.sunc.w, mu = dot(dir, u.sun.xyz);\n"
 	"  // the forward lobe held to 1 (at g 0.6 it is 2.5 looking into the sun: the low sun washed the whole view out)\n"
-	"  float ph = min(0.25 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5), 1.0);\n"
+	"  float ph = su_phase(g, mu);\n"
 	"  float ray = 0.75 * (1.0 + mu * mu);\n"
-	"  float T = 1.0, L = 0.0, ls = 0.0, lin = 0.0, llast = 1.0; float3 A = 0.0;\n"
+	"  float T = 1.0, L = 0.0, ls = 0.0, lin = 0.0, llast = 1.0, A = 0.0;\n"
 	"  for (int i = 0; i < n; ++i) {\n"
 	"    // steps closer together near the camera (t grows as the square): beams through trunks and arches are near\n"
 	"    float f = (float(i) + j) / float(n), t = dist * f * f, seg = 2.0 * dist * f / float(n);\n"
@@ -10170,14 +10254,14 @@ static const char POST_MSL[] =
 	"    ls += lit, lin += inr, llast = lit;\n"
 	"    float a = rho * seg;\n"
 	"    L += T * a * lit;\n"
-	"    if (vol && !sky) A += T * a * (1.0 - u.fs.x * (1.0 - lit));\n" /* the air's own light: the sky's, less in the sun's shadow */
+	"    if (vol) A += T * a * (1.0 - u.fs.x * (1.0 - lit));\n" /* the air's own light: the sky's, less in the sun's shadow */
 	"    T *= exp(-a);\n"
 	"  }\n"
-	"  SMO r; r.t = sky ? 1.0 : T;\n"
+	"  SMO r; r.td = float2(T, dist);\n"
 	"  if (u.hist.z < 0.0) { r.c = float4(ls / float(n), lin / float(n), 0.0, dist); return r; } // shafts_debug < 0: lit fraction, in-map fraction\n"
 	"  float3 o = u.sunc.rgb * (L * ph);\n"
+	"  if (vol) o += u.airc.rgb * (A * ray);\n"
 	"  if (vol && !sky) {\n"
-	"    o += u.airc.rgb * (A * ray);\n"
 	"    if (u.fv.z > 0.0) {\n" /* the ground mist: a layer some 1.5 units deep over the surface this ray ends on (the ground taken as */
 	"      // level there), in drifting patches; its depth along the ray in closed form, lit as the surface is: in the\n"
 	"      // sun's shadow by the sky alone (else a patch drifting over washes the shadows out, and they pulse)\n"
@@ -10209,8 +10293,9 @@ static const char POST_MSL[] =
 	"      }\n"
 	"    }\n"
 	"  }\n"
-	"  r.c = float4(select(float3(0.0), o, isfinite(o)), dist);\n"
-	"  r.t = sky ? 1.0 : T;\n"
+	"  float4 light = float4(o, vol ? L * ph : dist);\n"
+	"  r.c = select(float4(0.0), light, isfinite(light));\n"
+	"  r.td.x = T;\n"
 	"  return r;\n"
 	"}\n"
 	"// over frames: this frame's march and last frame's result where this texel's point was then, clamped to this frame's\n"
@@ -10220,21 +10305,23 @@ static const char POST_MSL[] =
 	"  int2 p = int2(in.pos.xy), hi = int2(u.lo.xy) - 1;\n"
 	"  float4 c = cur.read(uint2(p));\n"
 	"  if (u.hist.x <= 0.0) return c;\n"
-	"  float3 mn = c.rgb, mx = c.rgb;\n"
+	"  float4 mn = c, mx = c;\n"
 	"  for (int k = 0; k < 9; ++k) {\n"
 	"    if (k == 4) continue;\n"
-	"    float3 v = cur.read(uint2(clamp(p + int2(k % 3 - 1, k / 3 - 1), int2(0), hi))).rgb;\n"
+	"    int2 q = clamp(p + int2(k % 3 - 1, k / 3 - 1), int2(0), hi);\n"
+	"    float4 v = cur.read(uint2(q));\n"
 	"    mn = min(mn, v), mx = max(mx, v);\n"
 	"  }\n"
 	"  float2 fp = u.vp.xy + (float2(p) + 0.5) * (u.vp.zw * u.lo.zw);\n"
 	"  float dist;\n"
 	"  float3 dir = su_dir(u, fp, dt.read(uint2(clamp(fp, u.vp.xy, u.vp.xy + u.vp.zw - 1.0))), dist);\n"
-	"  float4 pc = u.pvp * float4(u.cam.xyz + dir * c.a - u.pcam.xyz, 1.0);\n"
+	"  float4 pc = u.pvp * float4(u.cam.xyz + dir * dist - u.pcam.xyz, 1.0);\n"
 	"  if (pc.w <= 1e-4) return c;\n"
 	"  float2 uv = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);\n"
 	"  if (any(uv < 0.0) || any(uv > 1.0)) return c;\n"
-	"  float3 h = clamp(hist.sample(s, uv).rgb, mn, mx);\n"
-	"  return float4(mix(c.rgb, h, u.hist.y), c.a);\n"
+	"  float4 h = clamp(hist.sample(s, uv), mn, mx);\n"
+	"  if (u.wind.w <= 0.5) h.a = c.a;\n"
+	"  return mix(c, h, u.hist.y);\n"
 	"}\n"
 	"// onto the scene (screen-blended): the four small texels round each pixel, weighted by how near they are and how alike\n"
 	"// in distance - a wall's edge takes the wall's shafts, the sky beside it the sky's\n"
@@ -10242,7 +10329,10 @@ static const char POST_MSL[] =
 	"                           depth2d<float> dt [[texture(1)]], texture2d<float> tt [[texture(2)]]) {\n"
 	"  float2 fp = in.pos.xy;\n"
 	"  float dist;\n"
-	"  su_dir(u, fp, dt.read(uint2(fp)), dist);\n"
+	"  float d = dt.read(uint2(fp));\n"
+	"  bool vol = u.wind.w > 0.5, sky = d >= 0.99999;\n"
+	"  bool beams = vol && sky && u.hist.z >= 0.0;\n"
+	"  float3 dir = su_dir(u, fp, d, dist);\n"
 	"  float2 h = (fp - u.vp.xy) * (u.lo.xy / u.vp.zw) - 0.5;\n"
 	"  int2 b = int2(floor(h)), hi = int2(u.lo.xy) - 1;\n"
 	"  float2 fr = h - float2(b);\n"
@@ -10251,15 +10341,25 @@ static const char POST_MSL[] =
 	"    int2 o = int2(k & 1, k >> 1);\n"
 	"    uint2 q = uint2(clamp(b + o, int2(0), hi));\n"
 	"    float4 t = ft.read(q);\n"
+	"    float2 td = vol ? tt.read(q).rg : float2(1.0, t.a);\n"
 	"    float w = (o.x ? fr.x : 1.0 - fr.x) * (o.y ? fr.y : 1.0 - fr.y) + 1e-3;\n"
-	"    w *= exp(-abs(t.a - dist) / (0.05 * dist + 0.5));\n"
-	"    sum += t.rgb * w, ws += w;\n"
-	"    if (u.wind.w > 0.5) tsum += tt.read(q).r * w;\n"
+	"    w *= exp(-abs(td.y - dist) / (0.05 * dist + 0.5));\n"
+	"    sum += (beams ? u.sunc.rgb * t.a : t.rgb) * w;\n"
+	"    ws += w, tsum += td.x * w;\n"
+	"  }\n"
+	/* Thin silhouettes can fall between all four rays. */
+	"  if (vol && ws <= 1e-6 && u.hist.z >= 0.0) {\n"
+	"    float mu = dot(dir, u.sun.xyz);\n"
+	"    float ray = 0.75 * (1.0 + mu * mu);\n"
+	"    float3 light = u.sunc.rgb * su_phase(u.sunc.w, mu);\n"
+	"    tsum = exp(-su_tau(u, dir, dist));\n"
+	"    sum = (light + (sky ? 0.0 : u.airc.rgb * ray)) * (1.0 - tsum);\n"
+	"    ws = 1.0;\n"
 	"  }\n"
 	"  float3 c = ws > 1e-6 ? sum / ws : float3(0.0);\n"
 	"  if (u.hist.z != 0.0) return float4(saturate(c * abs(u.hist.z)), 1.0); // shafts_debug: the term alone, scaled (no blend)\n"
-	"  if (u.wind.w > 0.5) {\n" /* the fog volume: the scene dimmed by the air, what it scatters added (ONE, 1 - src alpha) */
-	"    float a = dt.read(uint2(fp)) >= 0.99999 ? 0.0 : saturate(1.0 - (ws > 1e-6 ? tsum / ws : 1.0));\n" /* (as marched: the mist's patches too) */
+	"  if (vol) {\n" /* the fog volume: the scene dimmed by the air, what it scatters added (ONE, 1 - src alpha) */
+	"    float a = sky ? 0.0 : saturate(1.0 - tsum / ws);\n"
 	"    float r = (fract(sin(dot(fp, float2(12.9898, 78.233))) * 43758.5453) - 0.5) * (u.hist.w > 0.0 ? 0.0 : 1.0 / 255.0);\n"
 	"    return float4(max(c + r, 0.0), a);\n"
 	"  }\n"
@@ -10362,9 +10462,10 @@ static struct {
 	 * two
 	 */
 	id<MTLTexture> sh, shist[2];
-	/* what gets through, as marched (the fog volume's) */
+	/* The fog volume's transmittance and distance. */
 	id<MTLTexture> sht;
 	int shist_at; /* which of shist[] the last frame wrote */
+	int sh_volume; /* history includes the air's own light */
 	uint64_t sh_serial; /* that frame (0: none) */
 	float sh_pvp[16],
 		sh_pcam[3]; /* its view's turn times projection, its camera */
@@ -10442,8 +10543,8 @@ static int post_init(MTLPixelFormat scene_fmt)
 					      MTLPixelFormatRGBA16Float, 0);
 		{
 			/*
-			 * Two targets: in-scatter and distance, and what gets
-			 * through.
+			 * Filter the light over time. Keep transmittance and
+			 * distance from this frame.
 			 */
 			MTLRenderPipelineDescriptor *pd =
 				[[MTLRenderPipelineDescriptor alloc] init];
@@ -10456,7 +10557,7 @@ static int post_init(MTLPixelFormat scene_fmt)
 			pd.colorAttachments[0].pixelFormat =
 				MTLPixelFormatRGBA16Float;
 			pd.colorAttachments[1].pixelFormat =
-				MTLPixelFormatR16Float;
+				MTLPixelFormatRG16Float;
 			NSError *err = nil;
 			g_post.smarch = [made(FX_MADE_PIPELINE, "post")
 				newRenderPipelineStateWithDescriptor:pd
@@ -10617,16 +10718,17 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 	int q = g_fxs.shafts_q >= 1.5f ? 2 : 1, div = q == 2 ? 3 : 5;
 	NSUInteger lw = (NSUInteger)(vw / div), lh = (NSUInteger)(vh / div);
 	lw = lw ? lw : 1, lh = lh ? lh : 1;
+	if (g_post.sh.width != lw || g_post.sh.height != lh)
+		g_post.sh_serial = 0;
 	if (!post_tex(&g_post.sh, lw, lh, MTLPixelFormatRGBA16Float) ||
-	    !post_tex(&g_post.sht, lw, lh, MTLPixelFormatR16Float) ||
+	    !post_tex(&g_post.sht, lw, lh, MTLPixelFormatRG16Float) ||
 	    !post_tex(&g_post.shist[0], lw, lh, MTLPixelFormatRGBA16Float) ||
 	    !post_tex(&g_post.shist[1], lw, lh, MTLPixelFormatRGBA16Float))
 		return;
 	memcpy(u.m, g_shd.u.m, sizeof u.m),
 		memcpy(u.cas, g_shd.u.cas, sizeof u.cas);
 	/* The haze: as thick as the game's fog, thicker the nearer its end. */
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								1000.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 1000.0f;
 	fog_end = fminf(fmaxf(fog_end, 30.0f), 3000.0f);
 	memcpy(u.cam, g_shd.u.cam, 12);
 	u.cam[3] = fminf(fmaxf(g_fxs.shafts_dist, 10.0f), fog_end * 1.5f);
@@ -10637,9 +10739,10 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 	 * The light: this frame's sun or moon color, as strong as the shadows.
 	 */
 	float sc[3] = { 1.0f, 0.95f, 0.85f };
-	if (s->sun_dir[3] != 0.0f)
-		sc[0] = s->sun_color[0], sc[1] = s->sun_color[1],
-		sc[2] = s->sun_color[2];
+	const float *zs = scene_sun(s, NULL);
+
+	if (zs)
+		memcpy(sc, zs, sizeof(sc));
 	/*
 	 * Strongest with the light low (long paths through haze, the look of
 	 * dawn and dusk). About a quarter of that overhead, since clear midday
@@ -10737,6 +10840,7 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 	      jy = u.cam[1] - g_post.sh_pcam[1],
 	      jz = u.cam[2] - g_post.sh_pcam[2];
 	int have = g_post.sh_serial && g_post.sh_serial + 1 == g_serial &&
+		   g_post.sh_volume == vol &&
 		   jx * jx + jy * jy + jz * jz < 25.0f && !cam_cut();
 	memcpy(u.pvp, g_post.sh_pvp, 64), memcpy(u.pcam, g_post.sh_pcam, 12);
 	u.hist[0] = have && g_fxs.shafts_debug >= 0.0f ? 1.0f : 0.0f,
@@ -10785,7 +10889,9 @@ static void post_shafts(GfxTex *color, const GfxScene *s, id<MTLTexture> depth,
 					g_post.scomp,
 		    (MTLViewport){ vx, vy, vw, vh, 0, 1 }, &u, sizeof u, out,
 		    depth, g_post.sht, tag);
-	g_post.shist_at ^= 1, g_post.sh_serial = g_serial;
+	g_post.shist_at ^= 1;
+	g_post.sh_volume = vol;
+	g_post.sh_serial = g_fxs.shafts_debug < 0.0f ? 0 : g_serial;
 	memcpy(g_post.sh_pvp, VP, 64), memcpy(g_post.sh_pcam, u.cam, 12);
 }
 
@@ -10835,8 +10941,7 @@ static float fog_at_cam(float sigma, float cam_y)
 
 static float fog_sigma(const GfxScene *s)
 {
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								600.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
 	fog_end = fminf(fmaxf(fog_end, 20.0f), 3000.0f);
 	float k = fmaxf(g_fxs.fog_density, 0.0f) * 3.2f /
 		  fog_end; /* exp(-3.2): 4% */
@@ -10876,16 +10981,19 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	      vh = (float)s->vp[3];
 	if (vw < 16 || vh < 16 || vx + vw > ct.width || vy + vh > ct.height)
 		vx = vy = 0, vw = (float)ct.width, vh = (float)ct.height;
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								600.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
 	u.cam[0] = iv[12], u.cam[1] = iv[13], u.cam[2] = iv[14],
 	u.cam[3] = fminf(fmaxf(fog_end, 20.0f), 3000.0f) * 1.5f;
 	/*
-	 * Toward the sun or moon in world space; the scene's is in camera
-	 * space.
+	 * Toward the sun or moon in world space: the zone's, or else the
+	 * scene's, which is in camera space.
 	 */
 	float sd[3] = { 0, -1, 0 };
-	if (s->sun_dir[3] != 0.0f)
+
+	if (zone_lit()) {
+		if (g_zl.l.dir[3] > 0.0f)
+			memcpy(sd, g_zl.l.dir, sizeof(sd));
+	} else if (s->sun_dir[3] != 0.0f)
 		for (int j = 0; j < 3; ++j)
 			sd[j] = s->sun_dir[0] * iv[j] +
 				s->sun_dir[1] * iv[4 + j] +
@@ -10907,11 +11015,12 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	int shafts = g_fxs.post_shafts > 0.0f && g_shd.zmap &&
 		     g_shd.cframe == g_serial && g_shd.u.dir[3] > 0.0f;
 	float up = fmaxf(-u.sun[1], 0.0f), low = 1.0f - up;
+	const float *zs = scene_sun(s, NULL);
+
 	for (int c = 0; c < 3; ++c)
-		u.sunc[c] = shafts || s->sun_dir[3] == 0.0f ?
-				    0.0f :
-				    fmaxf(s->sun_color[c], 0.0f) *
-					    (0.15f + 0.6f * low * low);
+		u.sunc[c] = shafts || !zs ? 0.0f :
+					    fmaxf(zs[c], 0.0f) *
+						    (0.15f + 0.6f * low * low);
 	u.p[0] = fog_at_cam(fog_sigma(s), u.cam[1]),
 	u.p[1] = fmaxf(g_fxs.fog_thin, 0.0f),
 	u.p[2] = fmaxf(g_fxs.fog_lamps, 0.0f) *
@@ -11720,6 +11829,10 @@ static id<MTLTexture> up_tex(GfxTex *t, MTLTextureUsage extra)
 static void up_sync(GfxTex *bb)
 {
 	static int defaults;
+	static float shown_was = 1.0f;
+	float shown = bb && gfx_share ? gfx_share->scale(bb->w, bb->h) : 1.0f;
+	/* the whole frame is drawn small, so there is nothing to scale up */
+	int small = shown < 0.999f;
 
 	/*
 	 * Anti-aliasing: FXAA (aa) at render scale 1, MetalFX's temporal below
@@ -11735,8 +11848,10 @@ static void up_sync(GfxTex *bb)
 		}
 	}
 	int mode = g_fxs.upscale >= 1.5f ? 2 : g_fxs.upscale >= 0.5f ? 1 : 0;
-	float scale = gfx_render_scale();
+	float scale = small ? 1.0f : gfx_render_scale();
 
+	if (small)
+		mode = 0;
 	if (mode == 2 && scale >= 0.999f && g_fxs.upscale_native < 0.5f)
 		mode = 0;
 	/*
@@ -11754,8 +11869,15 @@ static void up_sync(GfxTex *bb)
 	    up_lib())
 		mode = 3;
 	uint32_t ow = bb ? bb->w : 0, oh = bb ? bb->h : 0;
-	uint32_t iw = (uint32_t)(ow * scale + 0.5f) & ~1u,
-		 ih = (uint32_t)(oh * scale + 0.5f) & ~1u;
+	float size = small ? shown : scale;
+	uint32_t iw = (uint32_t)(ow * size + 0.5f) & ~1u,
+		 ih = (uint32_t)(oh * size + 0.5f) & ~1u;
+	if (shown != shown_was) {
+		fprintf(stderr, "[recomp] gfx: shown at %ux%u\n", iw, ih);
+		gfx_up_reset("the shown size changed");
+		g_up.prev_serial = 0;
+		shown_was = shown;
+	}
 	if (iw < 64 || ih < 64 || iw > 8192 || ih > 8192)
 		mode = 0;
 	if (mode != g_up.mode ||
@@ -11790,9 +11912,10 @@ static void up_sync(GfxTex *bb)
 	gfx_up_jitter(g_up.jit);
 	int remade = 0;
 	for (GfxTex *t = g_targets; t; t = t->next_target) {
-		int want = mode && t != bb && t->world_seen &&
-			   t->type == GFX_TEX_2D && t->levels == 1 &&
-			   t->w == g_up.world_w && t->h == g_up.world_h;
+		int world = t != bb && t->world_seen && t->w == g_up.world_w &&
+			    t->h == g_up.world_h;
+		int want = (small ? world || t == bb : mode && world) &&
+			   t->type == GFX_TEX_2D && t->levels == 1;
 		uint32_t pw = want ? iw : t->w, ph = want ? ih : t->h;
 		if (want == t->virt && t->tex.width == pw &&
 		    t->tex.height == ph)
@@ -13019,7 +13142,10 @@ static void scene_fx(GfxTex *color, const GfxScene *s, int defer)
 					gfx_normalize3(g_fx.sunw);
 				}
 				g_fx.sunw_seen = g_serial;
-				fx_ease(g_fx.suncol, s->sun_color, 3, 0.1f);
+				const float *zs = scene_sun(s, NULL);
+
+				fx_ease(g_fx.suncol, zs ? zs : s->sun_color, 3,
+					0.1f);
 			}
 			/*
 			 * Keep the sun for whatever needs it: shadows, god
@@ -13058,12 +13184,18 @@ static void scene_fx(GfxTex *color, const GfxScene *s, int defer)
 							    0.0f),
 						      1.0f);
 				if (own) {
-					float dl = 0.2126f * s->sun_color[0] +
-						   0.7152f * s->sun_color[1] +
-						   0.0722f * s->sun_color[2];
-					float al = 0.2126f * s->ambient[0] +
-						   0.7152f * s->ambient[1] +
-						   0.0722f * s->ambient[2];
+					const float *amb,
+						*zs = scene_sun(s, &amb);
+					static const float none[3];
+
+					if (!zs)
+						zs = none;
+					float dl = 0.2126f * zs[0] +
+						   0.7152f * zs[1] +
+						   0.0722f * zs[2];
+					float al = 0.2126f * amb[0] +
+						   0.7152f * amb[1] +
+						   0.0722f * amb[2];
 					float r = dl / fmaxf(dl + al, 1e-3f);
 					float want = fminf(
 						fmaxf((r - g_fxs.sun_direct) /
@@ -13709,7 +13841,8 @@ enum {
 		10, /* 40 labels: a portrait panel's macro row, shoulders and menu buttons too */
 };
 static id<MTLTexture> g_labels;
-static char g_label_text[LABEL_COLS * LABEL_ROWS][12];
+static char g_label_text[LABEL_COLS * LABEL_ROWS]
+			[sizeof(((GfxTouchShape *)0)->label)];
 static uint64_t g_label_used[LABEL_COLS *
 			     LABEL_ROWS]; /* the draw it was last used in */
 static int g_nlabels;
@@ -15106,8 +15239,20 @@ void gfx_present(GfxTex *bb)
 #if !TARGET_OS_IPHONE
 			bench_setup();
 			int covered_shown = 0;
+			uint64_t share_id = 0;
+			int shared = 0;
 
-			if (bench_skip()) {
+			if (gfx_share) {
+				gfx_cpu_enter(GFX_CPU_ACQUIRE);
+				out = (id<MTLTexture>)gfx_share->target(
+					g_dev, (uint32_t)bb->tex.width,
+					(uint32_t)bb->tex.height, &share_id);
+				gfx_cpu_leave(GFX_CPU_ACQUIRE);
+				shared = out != nil;
+			}
+			if (shared) {
+				gfx_present_holds = 0;
+			} else if (bench_skip()) {
 				out = bench_target();
 				gfx_present_holds = 0;
 			} else {
@@ -15288,6 +15433,12 @@ void gfx_present(GfxTex *bb)
 				else if (drawable)
 					present_at(drawable, gfx_present_at_ns);
 				present_band();
+				if (shared)
+					[cmd() addCompletedHandler:^(
+						       id<MTLCommandBuffer> c) {
+						(void)c;
+						gfx_share->ready(share_id);
+					}];
 #endif
 				bb->used = g_serial;
 			}

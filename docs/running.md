@@ -34,6 +34,7 @@ The data folder holds:
 - `settings.reg`: the display settings, written once with defaults
 - `saved.reg`: the game's own saves
 - `modern.cfg`, `addons.cfg` and the addon folders (`xi`, `ashita`, `windower`)
+- `games.lock`, which keeps two games from saving at the same moment
 - `textures/` (optional)
 - `patch.<version>.ver`, for an install without a `patch.ver`
 - `entryz.dic`, an empty name dictionary that character creation needs, for an install without
@@ -75,6 +76,7 @@ build/host64 --game ~/SquareEnix/"FINAL FANTASY XI" \
 | `--reg <file.reg>` | A registry export to load (up to 8; later files win). The game reads its settings (resolution, window mode, sound) from its registry keys. Start from this repo's `assets/ffxi.reg`. |
 | `--reg-overlay <file.reg>` | Where the game saves settings it changes. Loaded after the `--reg` files, which are never rewritten. |
 | `--data-dir <folder>` | Where `host64` keeps its own files (see above). Default: the sign-in screen's data folder; with no sign-in screen, none (the `patch.<version>.ver` and `entryz.dic` then go beside `host64`). |
+| `--addons-cfg <file>` | Which addons load, in place of `<data dir>/addons.cfg`. A launcher gives each account's game its own. |
 | `--reg-final <file.reg>` | Loaded after the overlay, so it wins over what the game saved (up to 8). Without one, `<data dir>/settings.reg` is loaded here. |
 | `--dats <folder>` | DAT overlays, the way XIPivot does them (up to 8; the first folder given wins). See below. |
 | `--textures <folder>` | A texture pack: high-resolution replacements for the game's textures (up to 8; the first with a texture wins). Default `<data dir>/textures`. The bundled packs come after these. |
@@ -87,6 +89,7 @@ build/host64 --game ~/SquareEnix/"FINAL FANTASY XI" \
 | `--draw-distance <k>` | How far the world is drawn: a factor from 0.5 to 20 (1 as the game draws), or world x characters (`3x1.5`). |
 | `--lod near\|game` | `near`, the default, draws the world's most detailed models at every distance; `game` lets the game pick. |
 | `--cexi off\|items\|full` | A CatsEyeXI-style server's custom item and gear ids (`items`), and its spells and abilities too (`full`). Off by default. |
+| `--language en\|ja` | The language of the game's text: English (the default) or Japanese. Every install has the files for both. |
 | `--addon-harness <script>` | Developers: run addons with this script, without the game (`host/addons/harness.c`). |
 
 The game writes its `USER` folder in the install unless `--user-dir` moves it. If host64 can't
@@ -268,6 +271,8 @@ and no newline. Numbers are unsigned decimal. Use a fresh positive
 | `FFXI_FPS_LIMIT=<n>` | Hold uncapped frames to n a second, over the setting. |
 | `FFXI_HEADLESS_CHARACTER=<name>` | [Start a headless test in the world](#start-a-headless-test-in-the-world) on loopback. |
 | `FFXI_TIME_SCALE=<rate>` | [Fixed steps](#speed-up-or-step-through-a-test) in the world. Game seconds per real second. Use 0 to start paused. |
+| `FFXI_HEADLESS_AUDIO=1` | Keep the game's sound setting in fixed-step tests with the null renderer. By default these tests turn off sound for the run only. |
+| `FFXI_HEADLESS_NATIVE_MOVEMENT=0` | Use the game's own ground and bone queries in fixed-step tests with the null renderer. |
 | `FFXI_SIM_FPS=<n>` | Frames per game second with `FFXI_TIME_SCALE`. From 30 to 1000, default 60. |
 | `FFXI_GROUP_CLOCK_FD=<fd>` | [Run several clients on one clock](#run-several-clients-on-one-clock) on Linux. |
 | `FFXI_CONTROL=<port>` | Open the local control port. Use 1 for port 54300. |
@@ -296,8 +301,9 @@ and no newline. Numbers are unsigned decimal. Use a fresh positive
 | `FFXI_VSYNC=0` | Never wait for the display, to measure frame rates past its refresh rate. |
 | `FFXI_NATIVE_GEOMETRY=1` | Skin characters with SSE-order kernels (NEON or SSE2, `runtime/portable/geometry/geometry_simd.c`) instead of the translated x87 code, on builds with a verified layout (2025-11-12). Same output as the original's SSE path; no measured FPS gain on desktop. |
 | `FFXI_TEXLOAD=0` | Build zone textures' DXT blocks and normal maps with the translated D3DX and game code instead of `host/texload.c`'s C. Both give the same bytes; the C cuts a zone change's frameless stretch from about 700 ms to 270 ms. `FFXI_TEXLOAD=check` runs both on every block and normal map and logs the counts per zone change and any difference. |
-| `FFXI_TEXCACHE=0` | Load every zone texture's surfaces with D3DX instead of `host/texcache.c`'s pack. The pack, `<data dir>/texcache.pack` (the cache folder without one), keeps the bytes of each D3DX surface load the game makes, keyed by a hash of its source bytes, formats and sizes, so a zone visited before skips D3DX: its loads take about 4 ms instead of about 110 ms. A damaged or partial pack is cut back to its last whole batch and those loads are written again; a pack from another FFXiMain.dll starts over. `FFXI_TEXCACHE=check` runs D3DX on every hit too and logs any difference from the pack. Each zone change logs its hits, misses and time as `[texcache]`. |
+| `FFXI_TEXCACHE=0` | Load every zone texture's surfaces with D3DX instead of `host/texcache.c`'s pack. The pack, `<data dir>/texcache.pack` (the cache folder without one), keeps the bytes of each D3DX surface load the game makes, keyed by a hash of its source bytes, formats and sizes, so a zone visited before skips D3DX: its loads take about 4 ms instead of about 110 ms. A damaged or partial pack is cut back to its last whole batch and those loads are written again; a pack from another FFXiMain.dll starts over. `FFXI_TEXCACHE=check` runs D3DX on every hit too and logs any difference from the pack. Each zone change logs its hits, misses and time as `[texcache]`. Off by default on the Wii, where it keeps 4 MB (`FFXI_TEXCACHE=1`). |
 | `FFXI_TEXCACHE_MB=<n>` | The pack's size limit in megabytes (default 1024). Twelve outdoor zones and the sign-in filled 45 MB, so the default holds about 250 zones. A zone change whose new loads would pass the limit starts the pack over. |
+| `FFXI_COLLISION=0` | Test collision rays against every triangle of a model, as the game does. By default `host/collfast.c` first leaves out the triangles that are nowhere near the ray, which gives the same hits. Only on the 2026-12-03 build. |
 | `FFXI_CACHE_DIR` | Where `fx.txt` and the pipeline cache go. Default `~/Library/Caches/FFXI` on macOS, `$XDG_CACHE_HOME/FFXI` (or `~/.cache/FFXI`) on Linux, `%LOCALAPPDATA%\FFXI` on Windows. |
 | `FFXI_RECOMP_TRACE=1` | Log every shim call, and every failed `CreateFileA` / `FindFirstFileA` path. |
 | `FFXI_RECOMP_MISSING=1` | Log imports that have no shim. |

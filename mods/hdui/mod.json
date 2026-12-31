@@ -1,0 +1,8 @@
+{
+  "name": "hdui",
+  "title": "HD interface",
+  "description": "The game's own windows, buttons and bars, redrawn sharp.",
+  "version": "1.0",
+  "platforms": ["windows", "macos", "linux"],
+  "default": "off"
+}

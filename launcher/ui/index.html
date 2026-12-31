@@ -28,6 +28,7 @@
       <button id="add-pill" class="pill">Add account</button>
       <button id="addons-pill" class="pill">Addons</button>
       <button id="settings-pill" class="pill" hidden>Settings</button>
+      <button id="game-update-pill" class="pill" title="Update the selected account's game files from PlayOnline" hidden>Update game</button>
       <button id="phone-pill" class="pill" hidden>Phone</button>
       <button id="bug-pill" class="pill">Report a bug</button>
       <button id="exit-pill" class="pill">Exit</button>
@@ -46,7 +47,7 @@
   </aside>
 
   <!-- home: pick an account, as the Mac login screen does -->
-  <main id="home">
+  <main id="home" data-caption="Accounts">
     <div id="avatars" class="avatars"></div>
     <div class="who">
       <span class="acct-name"><span id="acct-label" class="acct-label"></span><button id="acct-edit" class="acct-edit" title="Edit this account" hidden><svg viewBox="0 0 16 16"><path d="M11.2 2.3l2.5 2.5-8.2 8.2-3.1.6.6-3.1z M9.6 3.9l2.5 2.5"/></svg></button></span>
@@ -60,6 +61,17 @@
 
     <div id="acct-panel" class="acct-panel">
       <div id="acct-list" class="acct-list"></div>
+      <!-- accounts that start together -->
+      <div id="groups" class="groups" hidden>
+        <div class="groups-head"><b>Play together</b><small id="groups-hint">Start several accounts with one button.</small><button type="button" id="group-add" class="button">New group</button></div>
+        <div id="group-list" class="group-list"></div>
+      </div>
+      <!-- several games in one window (wall.rs) -->
+      <div id="one-window" class="one-window" hidden>
+        <label title="Games you start from now on share a window. Click a game there to play it."><input type="checkbox" id="one-window-on"> Show all games in one window</label>
+        <button type="button" id="one-window-open" class="button" hidden>Open the window</button>
+      </div>
+      <div id="welcome-language" hidden>Language<span class="pick"></span></div>
       <div id="acct-foot" class="acct-foot">
         <button type="button" id="acct-add" class="button" title="Add an account" aria-label="Add an account">Add an account</button>
         <button type="button" id="acct-edit-btn" class="button" hidden>Edit</button>
@@ -146,6 +158,7 @@
 
   <!-- an account card's right-click menu -->
   <div id="acct-menu" class="glass acct-menu" role="menu" hidden>
+    <button data-op="close" role="menuitem" hidden>Close the game…</button>
     <button data-op="edit" role="menuitem">Edit account…</button>
     <button data-op="portrait" role="menuitem">Change portrait…</button>
     <div class="menu-rule"></div>
@@ -288,6 +301,18 @@
       </div>
     </section>
 
+    <!-- the accounts of a group, which start together -->
+    <form id="sheet-group" class="card picker-card group-card" hidden autocomplete="off">
+      <div class="card-head"><span class="card-title">Play together</span></div>
+      <label class="group-name"><span>Name</span><input id="group-name" maxlength="40" spellcheck="false"></label>
+      <div id="group-accounts" class="group-accounts"></div>
+      <div class="card-foot group-foot">
+        <button type="button" id="group-delete" class="button danger">Delete</button>
+        <button type="button" id="group-cancel" class="button">Cancel</button>
+        <button type="submit" id="group-save" class="button primary">Save</button>
+      </div>
+    </form>
+
     <!-- the selected account's portrait: on the sign-in screen -->
     <section id="sheet-portrait" class="card picker-card" hidden>
       <div class="card-head"><span class="card-title">Portrait</span><span id="portrait-acct" class="dim small"></span><button class="link done">Done</button></div>
@@ -302,16 +327,16 @@
       <span class="card-foot note">Saved per account: the picture behind this window while the account is selected.</span>
     </section>
 
-    <!-- addons: Ashita's and Windower's registries, the launcher's list of popular ones, and .zip
+    <!-- the game's own mods (mods.rs), and addons: Ashita's and Windower's registries, the launcher's list of popular ones, and .zip
          files or folders dropped on the sheet (addons.rs) -->
     <section id="sheet-addons" class="card addons-card" hidden>
       <div class="card-head"><span class="card-title">Addons</span><span id="addons-sub" class="dim small">Lua addons for the game; plugins (DLLs) don't run on it.</span><button class="link done">Done</button></div>
       <div class="addons-bar">
-        <div class="segmented addons-kinds"><button data-kind="ashita">Ashita</button><button data-kind="windower">Windower</button><button data-kind="xi">XI on Anything</button></div>
+        <div class="segmented addons-kinds"><button data-kind="mods">Mods</button><button data-kind="ashita">Ashita</button><button data-kind="windower">Windower</button><button data-kind="xi">XI on Anything</button></div>
       </div>
       <div class="addons-bar">
         <input id="addons-search" placeholder="Search addons" spellcheck="false">
-        <div class="segmented"><button data-show="installed">Installed</button><button data-show="popular">Popular</button><button data-show="all">All</button><button data-show="updates">Updates</button></div>
+        <div id="addons-show" class="segmented"><button data-show="installed">Installed</button><button data-show="popular">Popular</button><button data-show="all">All</button><button data-show="updates">Updates</button></div>
       </div>
       <div id="addon-list" class="addon-list"></div>
       <div id="addons-drop" class="addons-drop" hidden><span>Drop to install</span><span class="dim small">A .zip from GitHub or a release, or an addon's folder</span></div>
@@ -325,13 +350,13 @@
 
     <!-- the game on an iPhone or iPad (phone.rs) or an Android device (android.rs), built and installed from this computer -->
     <section id="sheet-phone" class="card phone-card" hidden>
-      <div class="card-head"><span class="card-title" id="phone-title">Phone</span><button class="link done">Done</button></div>
+      <div class="card-head"><span class="card-title" id="phone-title" data-caption="Phone">Phone</span><button class="link done">Done</button></div>
       <div id="phone-guide" class="phone-guide">
         <div class="guide-col">
           <h3>iPhone and iPad</h3>
           <ol>
             <li>Get <b>XI-on-Anything.ipa</b> from the latest release at <a href="#" class="ext" data-url="https://github.com/ff-on-anything/xi-on-anything/releases/latest">github.com/ff-on-anything/xi-on-anything/releases/latest</a>.</li>
-            <li>Install <b>Sideloadly</b> (<a href="#" class="ext" data-url="https://sideloadly.io">sideloadly.io</a>) on this computer.</li>
+            <li>Get <b>Sideloadly</b> (<a href="#" class="ext" data-url="https://sideloadly.io">sideloadly.io</a>) on this computer.</li>
             <li>Connect the iPhone, open the .ipa in Sideloadly and sign in with your Apple Account. A free one works, but its apps run for 7 days, then you install again.</li>
             <li>On the iPhone, trust the account in Settings &gt; General &gt; VPN &amp; Device Management. Turn on Developer Mode in Settings &gt; Privacy &amp; Security if it asks.</li>
             <li>Open the app and add your game and signing certificate there.</li>
@@ -384,6 +409,9 @@
 
   </div>
 
+  <script src="i18n.js"></script>
+  <script src="lang/ja.js"></script>
+  <script src="lang/zh-Hans.js"></script>
   <script src="theme/glow.js"></script>
   <script src="theme/nav.js"></script>
   <script src="theme/scroll.js"></script>
@@ -392,6 +420,7 @@
   <script src="pad.js"></script>
   <script src="settings-data.js"></script>
   <script src="provider.js"></script>
+  <script src="game-update.js"></script>
   <script src="main.js"></script>
   <script src="bugreport.js"></script>
   <script src="wizard.js"></script>

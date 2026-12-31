@@ -370,7 +370,7 @@
     menu: [["ud", "Choose"], ["a", "Open"], ["lb rb", "Section"], ["b", "Exit"]],
     accounts: [["ud", "Choose"], ["a", "Sign in"], ["x", "Actions"], ["y", "Add"], ["lb rb", "Section"], ["b", "Menu"]],
     settings: [["ud", "Choose"], ["lr", "Change"], ["y", "Default"], ["lb rb", "Section"], ["b", "Menu"]],
-    addons: [["ud", "Choose"], ["a", "On / off"], ["x", "Actions"], ["lb rb", "Ashita / Windower"], ["b", "Menu"]],
+    addons: [["ud", "Choose"], ["a", "On / off"], ["x", "Actions"], ["lb rb", "Mods / Ashita / Windower"], ["b", "Menu"]],
     phone: [["lb rb", "Section"], ["b", "Menu"]],
     settingsList: [["ud", "Choose"], ["a", "Open"], ["b", "Menu"]],
     "wizard-server": [["ud", "Choose"], ["a", "Select"], ["start", "Next"], ["b", "Cancel"]],

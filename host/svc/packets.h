@@ -26,6 +26,15 @@ void xi_packet_send(const uint8_t *p, size_t n);
  */
 void xi_packet_inject(int outgoing, const uint8_t *p, size_t n);
 /*
+ * For a packet_out client, while it handles a packet: sends p right before
+ * that packet (or right after it), under its sequence number. The game sends
+ * a lost packet again under its old number, and the server skips a number it
+ * has seen. So a client that adds the same packets again each time neither
+ * loses them nor sends them twice. Dropped if the packet is blocked. Clients
+ * do not see p. Returns 0, or -1 when there is no room.
+ */
+int xi_packet_beside(int after, const uint8_t *p, size_t n);
+/*
  * An addon's packet (Ashita's AddOutgoingPacket and AddIncomingPacket,
  * Windower's packets.inject). It goes through the addons' handlers now,
  * with injected set, then is queued as they left it. Ashita does the same,

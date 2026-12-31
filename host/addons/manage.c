@@ -6,7 +6,8 @@
  * more than one kind, xi wins, then Ashita, then Windower, as /addon load
  * picks.
  *
- * <data dir>/addons.cfg holds one line per addon: "name = on" or "name = off".
+ * <data dir>/addons.cfg, or the file --addons-cfg names, holds one line per
+ * addon: "name = on" or "name = off".
  * On the first frame, the ones that are on load after the kinds' own scripts
  * (default.txt, init.txt, boot.txt), in file order. The page sorts by name. An
  * addon new to the file goes last.
@@ -23,6 +24,7 @@
 #include "addons.h"
 #include "host.h"
 #include "plat.h"
+#include "savefile.h"
 #include "../modern.h"
 
 enum {
@@ -47,9 +49,12 @@ static int g_nknown, g_loaded_file;
 static Listed g_list[MAX_LISTED];
 static int g_nlist, g_pending;
 
-static void cfg_path(char *out, size_t n)
+static char g_cfg_path[1100]; /* --addons-cfg */
+static struct savefile g_file;
+
+void addons_set_cfg(const char *path)
 {
-	snprintf(out, n, "%saddons.cfg", xi_data_dir());
+	snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", path);
 }
 
 static Known *known(const char *name)
@@ -83,13 +88,18 @@ static char *trim(char *s)
 	return s;
 }
 
-static void load_file(void)
+static void write_all(struct savetext *t)
 {
-	if (g_loaded_file)
-		return;
-	g_loaded_file = 1;
-	char path[1200];
-	cfg_path(path, sizeof path);
+	savetext_add(
+		t,
+		"# Config > Addons: the addons that load with the game (on) and the ones known but left off.\n");
+	for (int i = 0; i < g_nknown; ++i)
+		savetext_add(t, "%s = %s\n", g_known[i].name,
+			     g_known[i].on ? "on" : "off");
+}
+
+static void read_all(const char *path)
+{
 	size_t size;
 	char *text = (char *)plat_read_file(path, &size);
 	if (!text)
@@ -111,22 +121,29 @@ static void load_file(void)
 	free(buf);
 }
 
+static void load_file(void)
+{
+	struct savetext t = { NULL, 0, 0 };
+	char path[1200];
+
+	if (g_loaded_file)
+		return;
+	g_loaded_file = 1;
+	if (g_cfg_path[0])
+		snprintf(path, sizeof(path), "%s", g_cfg_path);
+	else
+		snprintf(path, sizeof(path), "%saddons.cfg", xi_data_dir());
+	read_all(path);
+	write_all(&t);
+	savefile_open(&g_file, path, &t);
+}
+
 static void save_file(void)
 {
-	char path[1200], tmp[1210];
-	cfg_path(path, sizeof path);
-	snprintf(tmp, sizeof tmp, "%s.tmp", path);
-	FILE *f = fopen(tmp, "w");
-	if (!f)
-		return;
-	fprintf(f,
-		"# Config > Addons: the addons that load with the game (on) and the ones known but left off.\n");
-	for (int i = 0; i < g_nknown; ++i)
-		fprintf(f, "%s = %s\n", g_known[i].name,
-			g_known[i].on ? "on" : "off");
-	fclose(f);
-	plat_unlink(path);
-	plat_rename(tmp, path);
+	struct savetext t = { NULL, 0, 0 };
+
+	write_all(&t);
+	savefile_save(&g_file, &t);
 }
 
 static int by_name(const void *a, const void *b)

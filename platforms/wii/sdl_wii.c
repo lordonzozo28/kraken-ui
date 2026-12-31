@@ -49,6 +49,7 @@
 #include "pads_wii.h"
 #include "plat.h"
 #include "runtime.h"
+#include "usb_kbd.h"
 #include "wii_wide.h"
 #if __has_include("build.h")
 /* FFXI_MOUSE_CURSOR, FFXI_UI_RECT: the game's cursor, per build. */
@@ -301,6 +302,22 @@ void SDL_PumpEvents(void)
 {
 	poll_input();
 }
+
+bool SDL_HasEvent(Uint32 type)
+{
+	bool found = false;
+
+	lock(&g_qlock);
+	for (unsigned int i = g_qhead; i != g_qtail; i = (i + 1) % QUEUE) {
+		if (g_queue[i].type == type) {
+			found = true;
+			break;
+		}
+	}
+	unlock(&g_qlock);
+	return found;
+}
+
 bool SDL_PushEvent(SDL_Event *e)
 {
 	return push(e);
@@ -690,11 +707,17 @@ bool SDL_GetDisplayUsableBounds(SDL_DisplayID id, SDL_Rect *r)
 	return SDL_GetDisplayBounds(id, r);
 }
 
-/* The mouse is the Remote's pointer. No keyboard. */
+/* The mouse is the Remote's pointer. */
 static pthread_mutex_t g_mlock = PTHREAD_MUTEX_INITIALIZER;
 static float g_mx, g_my;
 static SDL_MouseButtonFlags g_mbuttons;
 static bool g_keystate[SDL_SCANCODE_COUNT];
+
+SDL_Keycode SDL_GetKeyFromScancode(SDL_Scancode sc, SDL_Keymod mod, bool event)
+{
+	(void)event;
+	return xi_keys_code(sc, mod);
+}
 
 const bool *SDL_GetKeyboardState(int *numkeys)
 {
@@ -710,7 +733,11 @@ bool SDL_OpenURL(const char *url)
 
 SDL_Keymod SDL_GetModState(void)
 {
-	return 0;
+#ifdef __wii__
+	return xi_usb_kbd_mod();
+#else
+	return SDL_KMOD_NONE;
+#endif
 }
 
 SDL_MouseButtonFlags SDL_GetMouseState(float *x, float *y)
@@ -973,7 +1000,7 @@ static int pads_wanted(void)
 
 		on = !(e && e[0] == '0');
 		rt_log("[wii] controls: %s; the picture %s, the client %dx480\n",
-		       on ? "Wii Remote 1 and its Classic Controller" : "none",
+		       on ? "Wii Remote 1 and what is plugged into it" : "none",
 		       xi_wii_wide()	  ? "16:9" :
 		       xi_wii_pillarbox() ? "4:3, pillarboxed" :
 					    "4:3",
@@ -1000,9 +1027,10 @@ static void pad_store(const struct XiPadIn *in, const struct XiPadOut *out)
 			      0, 0);
 		rt_log("[wii] controls: Wii Remote 1 %s%s\n",
 		       out->connected ? "connected" : "gone",
-		       out->connected && in->classic ?
-			       ", a Classic Controller on it" :
-			       "");
+		       !out->connected ? "" :
+		       in->classic     ? ", a Classic Controller on it" :
+		       in->nunchuk     ? ", a Nunchuk on it" :
+					 "");
 	}
 	for (int i = 0; changed && i < 32; ++i) {
 		uint32_t down = out->buttons >> i & 1u;
@@ -1052,6 +1080,7 @@ static void pad_poll(void)
 		rt_log("[padlog] Remote 1 %s, buttons %08x, pointer %s (%.0f, %.0f), left stick %.2f -> the game: buttons %08x, cursor %s (%.0f, %.0f), mouse %s, left stick %d,%d\n",
 		       !in.connected ? "none" :
 		       in.classic    ? "with its Classic Controller" :
+		       in.nunchuk    ? "with its Nunchuk" :
 				       "alone",
 		       in.buttons, in.ir_valid ? "on the TV" : "off",
 		       (double)in.ir_x, (double)in.ir_y, (double)in.lmag,
@@ -1078,6 +1107,37 @@ static void pad_poll(void)
 		mouse_wheel(out.wheel);
 	pad_cost();
 }
+
+/* The USB keyboard's keys, and the text they type. */
+static void key_poll(void)
+{
+	const uint32_t now = (uint32_t)SDL_GetTicks();
+	struct XiKeyEvent k;
+
+	while (xi_usb_kbd_next(now, &k)) {
+		SDL_Event e;
+
+		g_keystate[k.scancode] = k.down != 0;
+		memset(&e, 0, sizeof(e));
+		e.type = k.down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+		e.key.windowID = WINDOW_ID;
+		e.key.scancode = (SDL_Scancode)k.scancode;
+		e.key.key = xi_keys_code(k.scancode, k.mod);
+		e.key.mod = k.mod;
+		e.key.down = k.down != 0;
+		e.key.repeat = k.repeat != 0;
+		push(&e);
+		if (!k.text)
+			continue;
+		const char text[2] = { k.text, 0 };
+
+		memset(&e, 0, sizeof(e));
+		e.type = SDL_EVENT_TEXT_INPUT;
+		e.text.windowID = WINDOW_ID;
+		e.text.text = text;
+		push(&e);
+	}
+}
 #endif
 
 /*
@@ -1089,6 +1149,7 @@ static void poll_input(void)
 #ifdef __wii__
 	xi_wii_exit_point();
 	pad_poll();
+	key_poll();
 #endif
 	audio_report();
 }

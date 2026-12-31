@@ -79,6 +79,7 @@
 
 #include "../cachedir.h"
 #include "../gfx.h"
+#include "../recfile.h"
 #if defined(GFX_QUEUE)
 #define GFX_QUEUE_IMPL
 #include "gfx_queue.h"
@@ -340,6 +341,9 @@ static int g_up_dirty; /* pending transfer writes in g_upcb */
  * in-flight frames never see an overwritten descriptor.
  */
 enum {
+	BINDLESS_TEX_MIN = 1024,
+	BINDLESS_CUBE_MIN = 64,
+	BINDLESS_SAMP_MIN = 64,
 	BINDLESS_TEX_MAX = 8192,
 	BINDLESS_CUBE_MAX = 256,
 	BINDLESS_SAMP_MAX = 256,
@@ -1347,10 +1351,18 @@ static const VkAccessFlags2 AS_WR_AC =
 static const VkAccessFlags2 AS_RD_AC =
 	VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 
-static void bindless_init(void)
+static int bindless_supported(const VkDescriptorSetLayoutCreateInfo *dl)
 {
-	if (!g_has_bindless)
-		return;
+	VkDescriptorSetLayoutSupport support = {
+		VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT
+	};
+
+	vkGetDescriptorSetLayoutSupport(g_dev, dl, &support);
+	return support.supported;
+}
+
+static int bindless_layout(void)
+{
 	VkDescriptorSetLayoutBinding b[3] = {
 		{ 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, g_bindless.tex_cap,
 		  VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
@@ -1378,8 +1390,38 @@ static void bindless_init(void)
 	dl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
 	dl.bindingCount = 3;
 	dl.pBindings = b;
-	if (vkCreateDescriptorSetLayout(g_dev, &dl, NULL, &g_bindless.dsl) !=
-	    VK_SUCCESS) {
+	/*
+	 * The image and sampler limits can each exceed what fits in one
+	 * set. Keep room for the scene's 2D textures and PBR maps first.
+	 */
+	if (!bindless_supported(&dl)) {
+		uint32_t lo = BINDLESS_TEX_MIN, hi = g_bindless.tex_cap;
+
+		b[1].descriptorCount = BINDLESS_CUBE_MIN;
+		b[2].descriptorCount = BINDLESS_SAMP_MIN;
+		while (lo <= hi) {
+			uint32_t n = (lo + hi) / 2;
+
+			b[0].descriptorCount = n;
+			if (bindless_supported(&dl))
+				lo = n + 1;
+			else
+				hi = n - 1;
+		}
+		if (hi < BINDLESS_TEX_MIN)
+			return 0;
+		b[0].descriptorCount = hi;
+		g_bindless.tex_cap = hi;
+		g_bindless.cube_cap = b[1].descriptorCount;
+		g_bindless.samp_cap = b[2].descriptorCount;
+	}
+	return vkCreateDescriptorSetLayout(g_dev, &dl, NULL, &g_bindless.dsl) ==
+	       VK_SUCCESS;
+}
+
+static void bindless_init(void)
+{
+	if (!g_has_bindless || !bindless_layout()) {
 		g_has_bindless = 0;
 		return;
 	}
@@ -3294,13 +3336,11 @@ static const VkDynamicState DRAW_DYNAMIC[] = {
 };
 
 /*
- * The modules for a pair of shader keys, compiled once. Pipelines that differ
- * only in blending, attachments or topology share them, since the source
- * depends on the keys alone. Kept for the session in g_libs, under g_lib_lock,
- * because several workers build pipelines.
+ * Pipelines with the same shader keys share modules for the session.
+ * Several workers build pipelines, so g_lib_lock protects g_libs.
  */
 typedef struct Lib {
-	VkShaderModule vm, fm; /* fm VK_NULL_HANDLE for depth alone */
+	VkShaderModule vm, fm; /* fm is null for vertex-only pipelines */
 	int ok;
 } Lib;
 
@@ -3318,13 +3358,9 @@ static const Lib *library(const LibKey *k, const uint32_t *vs,
 	l = (Lib *)calloc(1, sizeof *l);
 	char *src = gfx_glsl_generate(&k->vs, &k->fs, vs, ps);
 	if (src) {
-		/*
-		 * Captured for ray tracing: no fragment function at all. The
-		 * sun's maps draw depth alone unless alpha-tested, but bounce
-		 * light draws its casters in color, so build_pipeline leaves
-		 * the function out.
-		 */
-		int none = k->vs.shadow == 2;
+		int none = k->vs.shadow == 2 ||
+			   (k->fs.depth_only && !alpha_tested(&k->fs));
+
 		l->vm = compile_glsl(src, 0);
 		l->fm = l->vm && !none ? compile_glsl(src, 1) : VK_NULL_HANDLE;
 		l->ok = l->vm && (l->fm || none);
@@ -3350,12 +3386,14 @@ static const Lib *library(const LibKey *k, const uint32_t *vs,
 static VkPipeline build_pipeline(const PipeKey *k, const uint32_t *vs,
 				 const uint32_t *ps)
 {
-	const Lib *l = library(&k->lib, vs, ps);
-	VkShaderModule vm = l->vm, fm = l->fm;
-	if (k->lib.vs.shadow && !alpha_tested(&k->lib.fs) &&
-	    !k->pipe.write_mask) /* depth alone: no fragment work */
-		fm = VK_NULL_HANDLE;
+	LibKey key = k->lib;
+	const Lib *l;
 	VkPipeline p = VK_NULL_HANDLE;
+
+	/* Bounce light draws the same casters in color. */
+	key.fs.depth_only = key.vs.shadow == 1 &&
+			    k->color == VK_FORMAT_UNDEFINED;
+	l = library(&key, vs, ps);
 	if (l->ok) {
 		VkPipelineColorBlendAttachmentState b = { 0 };
 		uint32_t wm = k->pipe.write_mask;
@@ -3392,7 +3430,7 @@ static VkPipeline build_pipeline(const PipeKey *k, const uint32_t *vs,
 			VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
 		};
 		p = make_pipeline(
-			vm, fm, g_layout, &b, (VkFormat)k->color,
+			l->vm, l->fm, g_layout, &b, (VkFormat)k->color,
 			(VkFormat)k->depth, (VkFormat)k->stencil, TOPO[k->topo],
 			k->fill ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
 			DRAW_DYNAMIC,
@@ -3408,22 +3446,13 @@ static VkPipeline build_pipeline(const PipeKey *k, const uint32_t *vs,
  */
 static void record_job(const PipeJob *j)
 {
+	const struct pipe_rec r = { &j->k, sizeof(j->k), j->vs,
+				    j->ps, j->nvs,	 j->nps };
+
 	if (!g_pipe_cache[0])
 		return;
 	pthread_mutex_lock(&g_file_lock);
-	FILE *f = fopen(g_pipe_cache, "ab");
-	if (f) {
-		uint32_t v[2] = { PIPE_MAGIC, (uint32_t)sizeof(PipeKey) };
-		fwrite(v, 4, 2, f);
-		fwrite(&j->k, sizeof(PipeKey), 1, f);
-		fwrite(&j->nvs, 4, 1, f);
-		if (j->nvs)
-			fwrite(j->vs, 4, j->nvs, f);
-		fwrite(&j->nps, 4, 1, f);
-		if (j->nps)
-			fwrite(j->ps, 4, j->nps, f);
-		fclose(f);
-	}
+	pipe_rec_append(g_pipe_cache, PIPE_MAGIC, &r);
 	pthread_mutex_unlock(&g_file_lock);
 }
 
@@ -3596,34 +3625,26 @@ static void queue_scene_job(struct scene_pipe *se, const uint32_t key[3],
 static void prewarm_pipelines(void)
 {
 	char dir[900];
-	if (!cache_dir(dir, sizeof dir))
+	struct pipe_rec r;
+	size_t size, at = 0;
+	uint32_t n = 0;
+
+	if (!cache_dir(dir, sizeof(dir)))
 		return;
-	snprintf(g_pipe_cache, sizeof g_pipe_cache, "%s/pipelines-vk.v1", dir);
-	FILE *f = fopen(g_pipe_cache, "rb");
-	if (!f)
-		return;
-	uint32_t n = 0, hdr[2];
-	while (fread(hdr, 4, 2, f) == 2 && hdr[0] == PIPE_MAGIC &&
-	       hdr[1] == sizeof(PipeKey)) {
+	snprintf(g_pipe_cache, sizeof(g_pipe_cache), "%s/pipelines-vk.v1", dir);
+	uint8_t *recs = recfile_load(g_pipe_cache, pipe_rec_size, &size);
+
+	while (pipe_rec_next(recs, size, &at, PIPE_MAGIC, sizeof(PipeKey),
+			     &r)) {
 		PipeKey k;
-		uint32_t nvs = 0, nps = 0, *vs = NULL, *ps = NULL;
-		int ok = fread(&k, sizeof k, 1, f) == 1 &&
-			 fread(&nvs, 4, 1, f) == 1 && nvs <= 65536;
-		if (ok && nvs)
-			vs = (uint32_t *)malloc(4u * nvs),
-			ok = fread(vs, 4, nvs, f) == nvs;
-		ok = ok && fread(&nps, 4, 1, f) == 1 && nps <= 65536;
-		if (ok && nps)
-			ps = (uint32_t *)malloc(4u * nps),
-			ok = fread(ps, 4, nps, f) == nps;
-		if (ok)
-			queue_job(&k, vs, nvs, ps, nps, 0), n++;
-		free(vs);
-		free(ps);
-		if (!ok)
-			break;
+
+		memcpy(&k, r.key, sizeof(k));
+		queue_job(&k, r.vs, r.nvs, r.ps, r.nps, 0);
+		n++;
 	}
-	fclose(f);
+	free(recs);
+	if (!n)
+		return;
 	fprintf(stderr,
 		"[recomp] gfx: building %u pipelines from %s in the background\n",
 		n, g_pipe_cache);
@@ -3683,13 +3704,16 @@ static void vk_cache_save(void)
 	void *data = malloc(n);
 	if (vkGetPipelineCacheData(g_dev, g_vkcache, &n, data) == VK_SUCCESS) {
 		char tmp[1100];
-		snprintf(tmp, sizeof tmp, "%s.tmp", g_vk_cache_file);
+
+		/* Each game its own: two may save at once. */
+		snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", g_vk_cache_file,
+			 (long)getpid());
 		FILE *f = fopen(tmp, "wb");
 		if (f) {
 			int ok = fwrite(data, 1, n, f) == n;
 			fclose(f);
-			if (ok)
-				rename(tmp, g_vk_cache_file);
+			if (!ok || rename(tmp, g_vk_cache_file) != 0)
+				remove(tmp);
 		}
 	}
 	free(data);
@@ -9757,14 +9781,9 @@ static void scene_pipe_record(const uint32_t key[3])
 	if (!g_scene_pipe_file[0] || !scene_pipe_key_valid(k))
 		return;
 	pthread_mutex_lock(&g_file_lock);
-	FILE *f = fopen(g_scene_pipe_file, "ab");
+	uint32_t rec[4] = { SCENE_PIPE_MAGIC, k[0], k[1], k[2] };
 
-	if (f) {
-		uint32_t rec[4] = { SCENE_PIPE_MAGIC, k[0], k[1], k[2] };
-
-		fwrite(rec, 4, 4, f);
-		fclose(f);
-	}
+	recfile_append(g_scene_pipe_file, rec, sizeof(rec));
 	pthread_mutex_unlock(&g_file_lock);
 }
 
@@ -9936,32 +9955,33 @@ static VkPipeline world_pipeline(int chars, uint32_t k, uint32_t sv, int blend,
 	return world_pipe(key, !scene_pipe_sync() && !g_pbr.on, 0);
 }
 
-static void scene_pipes_rewrite(void)
+static size_t scene_rec_size(const uint8_t *p, size_t n)
 {
-	char tmp[1100];
+	uint32_t magic;
 
-	snprintf(tmp, sizeof(tmp), "%s.tmp", g_scene_pipe_file);
-	pthread_mutex_lock(&g_file_lock);
-	FILE *f = fopen(tmp, "wb");
+	if (n < 16)
+		return 0;
+	memcpy(&magic, p, 4);
+	return magic == SCENE_PIPE_MAGIC ? 16 : 0;
+}
 
-	if (f) {
-		int ok = 1;
+/* Writes the pipelines in use in place of the records loaded. */
+static void scene_pipes_rewrite(size_t loaded)
+{
+	uint32_t *recs = malloc(16 * (size_t)g_world.npipe + 16), *w = recs;
 
-		for (uint32_t i = 0; i < g_world.npipe && ok; ++i) {
-			uint32_t rec[4] = { SCENE_PIPE_MAGIC,
-					    g_world.pipe[i]->key[0],
-					    g_world.pipe[i]->key[1],
-					    g_world.pipe[i]->key[2] };
-
-			if (fwrite(rec, 4, 4, f) != 4)
-				ok = 0;
-		}
-		if (fclose(f) != 0)
-			ok = 0;
-		if (!ok || rename(tmp, g_scene_pipe_file) != 0)
-			remove(tmp);
+	if (!recs)
+		return;
+	for (uint32_t i = 0; i < g_world.npipe; ++i) {
+		*w++ = SCENE_PIPE_MAGIC;
+		memcpy(w, g_world.pipe[i]->key, 12);
+		w += 3;
 	}
+	pthread_mutex_lock(&g_file_lock);
+	recfile_replace(g_scene_pipe_file, loaded, recs,
+			16 * (size_t)g_world.npipe);
 	pthread_mutex_unlock(&g_file_lock);
+	free(recs);
 }
 
 /* At start-up: rebuild scene renderer pipelines seen in earlier sessions. */
@@ -9969,27 +9989,21 @@ static void scene_pipes_prewarm(void)
 {
 	char dir[900];
 	uint32_t rec[4], n = 0;
+	size_t size;
 	int dirty = 0;
 
 	if (scene_pipe_sync() || !cache_dir(dir, sizeof(dir)))
 		return;
 	snprintf(g_scene_pipe_file, sizeof(g_scene_pipe_file),
 		 "%s/scene_pipelines-vk.v2", dir);
-	FILE *f = fopen(g_scene_pipe_file, "rb");
+	uint8_t *recs = recfile_load(g_scene_pipe_file, scene_rec_size, &size);
 
-	if (!f)
-		return;
-	if (!world_init()) {
-		fclose(f);
+	if (!recs || !world_init()) {
+		free(recs);
 		return;
 	}
-	size_t got;
-
-	while ((got = fread(rec, 1, sizeof(rec), f)) == sizeof(rec)) {
-		if (rec[0] != SCENE_PIPE_MAGIC) {
-			dirty = 1;
-			break;
-		}
+	for (size_t at = 0; at < size; at += sizeof(rec)) {
+		memcpy(rec, recs + at, sizeof(rec));
 		uint32_t key[3] = { rec[1], rec[2], rec[3] };
 
 		scene_pipe_norm(key);
@@ -10009,13 +10023,9 @@ static void scene_pipes_prewarm(void)
 		if (g_world.npipe > prev)
 			n++;
 	}
-	int err = ferror(f);
-
-	if (got != 0)
-		dirty = 1;
-	fclose(f);
-	if (dirty && !err)
-		scene_pipes_rewrite();
+	free(recs);
+	if (dirty)
+		scene_pipes_rewrite(size);
 	if (n)
 		fprintf(stderr,
 			"[recomp] gfx: building %u scene renderer pipelines in the background\n",
@@ -13091,6 +13101,81 @@ typedef struct WorldFx {
 } WorldFx;
 
 /*
+ * The sun's or moon's light as the scene renderer lit the zone. The game's own
+ * draws give it only for some views.
+ */
+struct zone_light {
+	float col[3], amb[3], dir[4]; /* dir[3] 1 with a sun or moon up */
+};
+static struct {
+	struct zone_light l;
+	uint64_t at; /* the frame it is from */
+	/* this frame's lights so far, and how many instances each lit */
+	struct zone_light seen[8];
+	uint32_t count[8], n, best;
+} g_zl;
+
+/*
+ * Counts the lights of one of this frame's zone batches. Each part of a zone
+ * has its own (a roofed part none), and which parts are drawn depends on the
+ * view, so the zone's light is the one most of the frame's instances use.
+ */
+static void zone_light(const GfxWorldFrame *f)
+{
+	if (g_zl.at != g_serial) {
+		g_zl.n = 0;
+		g_zl.best = 0;
+	}
+	for (uint32_t i = 0; i < f->ninst; ++i) {
+		const GfxWorldInst *w = &f->inst[i];
+		struct zone_light l;
+		uint32_t k = 0;
+
+		memcpy(l.col, w->sun_col, sizeof(l.col));
+		memcpy(l.amb, w->ambient, sizeof(l.amb));
+		memcpy(l.dir, w->sun_dir, sizeof(l.dir));
+		while (k < g_zl.n && memcmp(&g_zl.seen[k], &l, sizeof(l)))
+			++k;
+		if (k == g_zl.n) {
+			if (k == 8)
+				continue;
+			g_zl.seen[k] = l;
+			g_zl.count[k] = 0;
+			g_zl.n++;
+		}
+		if (++g_zl.count[k] > g_zl.count[g_zl.best])
+			g_zl.best = k;
+	}
+	if (g_zl.n) {
+		g_zl.l = g_zl.seen[g_zl.best];
+		g_zl.at = g_serial;
+	}
+}
+
+/* Whether the scene renderer drew the zone lately. */
+static int zone_lit(void)
+{
+	return g_zl.at && g_zl.at + 2 >= g_serial;
+}
+
+/*
+ * The sun's or moon's color for the effects, or NULL when there is none, and
+ * the ambient light with it. The zone's own when it was drawn lately: a draw of
+ * the moon just outside the view brings a light of its own.
+ */
+static const float *scene_sun(const GfxScene *s, const float **amb)
+{
+	if (zone_lit()) {
+		if (amb)
+			*amb = g_zl.l.amb;
+		return g_zl.l.dir[3] > 0.0f ? g_zl.l.col : NULL;
+	}
+	if (amb)
+		*amb = s->ambient;
+	return s->sun_dir[3] != 0.0f ? s->sun_color : NULL;
+}
+
+/*
  * Builds the effects' writes into w (x holds what they point at) and returns
  * how many. f is the zone's batch (its occlusion noted, lamps binned, items
  * kept for the cubes, per pixel only), or NULL for the characters'.
@@ -13104,6 +13189,8 @@ static uint32_t world_fx(WorldFx *x, const GfxWorldFrame *f, GfxTex *depth,
 		ao_note(f, depth);
 	int ao = ao_uniforms(&x->abi);
 
+	if (f)
+		zone_light(f);
 	if (f && tracing_on()) {
 		if (ao)
 			gfx_trace_f32_set(&gfx_trace.scene.ao_bound, 1.0f);
@@ -17487,7 +17574,7 @@ static const char SHAFT_GLSL[] =
 	"layout(location = 0) out vec4 oc;\n"
 	"layout(set = 0, binding = 1) uniform sampler2D t0;\n"
 	"#ifdef SHAFT_MARCH\n"
-	"layout(location = 1) out float ot; // what gets through (the fog volume's)\n"
+	"layout(location = 1) out vec2 td;\n"
 	"layout(set = 0, binding = 2) uniform sampler2DArrayShadow t1;\n" AIR_GLSL
 	"#else\n"
 	"layout(set = 0, binding = 2) uniform sampler2D t1;\n"
@@ -17501,6 +17588,10 @@ static const char SHAFT_GLSL[] =
 	"  float l = length(v);\n"
 	"  dist = sky ? u.cam.w : min(l, u.cam.w);\n"
 	"  return v / max(l, 1e-4);\n"
+	"}\n"
+	"float su_phase(float g, float mu) {\n"
+	"  float d = max(1.0 + g * g - 2.0 * g * mu, 1e-4);\n"
+	"  return min(0.25 * (1.0 - g * g) / pow(d, 1.5), 1.0);\n"
 	"}\n"
 	"#if defined(SHAFT_MARCH)\n"
 	"// low, smooth noise for the ground fog: value noise, two octaves, 0..1\n"
@@ -17517,7 +17608,7 @@ static const char SHAFT_GLSL[] =
 	"float su_depth(vec2 fp) { return texelFetch(t0, ivec2(clamp(fp, u.vp.xy, u.vp.xy + u.vp.zw - 1.0)), 0).r; }\n"
 	"// the ray to the surface (or as far as the rays go): steps spread as the square of their order, the first by this\n"
 	"// pixel's jitter; the light in-scattered, each step lit where the cascades see the sun. In the fog volume the air's\n"
-	"// own light too, the ground mist over the surface the ray ends on and the lamps' halos; ot what gets through\n"
+	"// own light too, the ground mist over the surface the ray ends on and the lamps' halos\n"
 	"void main() {\n"
 	"  vec2 lp = floor(gl_FragCoord.xy);\n"
 	"  vec2 fp = u.vp.xy + (lp + 0.5) * (u.vp.zw * u.lo.zw);\n"
@@ -17529,7 +17620,7 @@ static const char SHAFT_GLSL[] =
 	"  int n = int(u.p.z);\n"
 	"  float g = u.sunc.w, mu = dot(dir, u.sun.xyz);\n"
 	"  // the forward lobe held to 1 (at g 0.6 it is 2.5 looking into the sun: the low sun washed the whole view out)\n"
-	"  float ph = min(0.25 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5), 1.0);\n"
+	"  float ph = su_phase(g, mu);\n"
 	"  float ray = 0.75 * (1.0 + mu * mu);\n"
 	"  float T = 1.0, L = 0.0, ls = 0.0, lin = 0.0, llast = 1.0, A = 0.0;\n"
 	"  int cur_c = 0, mat_c = -1;\n"
@@ -17553,14 +17644,14 @@ static const char SHAFT_GLSL[] =
 	"    ls += lit, lin += inr, llast = lit;\n"
 	"    float a = rho * seg;\n"
 	"    L += T * a * lit;\n"
-	"    if (vol && !sky) A += T * a * (1.0 - u.fs.x * (1.0 - lit)); // the air's own light: the sky's, less in the sun's shadow\n"
+	"    if (vol) A += T * a * (1.0 - u.fs.x * (1.0 - lit));\n"
 	"    T *= exp(-a);\n"
 	"  }\n"
-	"  ot = sky ? 1.0 : T;\n"
+	"  td = vec2(T, dist);\n"
 	"  if (u.hist.z < 0.0) { oc = vec4(ls / float(n), lin / float(n), 0.0, dist); return; } // shafts_debug < 0\n"
 	"  vec3 o = u.sunc.rgb * (L * ph);\n"
+	"  if (vol) o += u.airc.rgb * (A * ray);\n"
 	"  if (vol && !sky) {\n"
-	"    o += u.airc.rgb * (A * ray);\n"
 	"    if (u.fv.z > 0.0) {\n"
 	"      // the ground mist: a layer some 1.5 units deep over the surface this ray ends on (the ground taken as level\n"
 	"      // there), in drifting patches; its depth along the ray in closed form, lit as the surface is - only over\n"
@@ -17578,11 +17669,18 @@ static const char SHAFT_GLSL[] =
 	"      float sky_k = mix(1.0, 0.35 + 0.65 * llast, clamp(u.sun.w, 0.0, 1.0));\n"
 	"      o += (u.airc.rgb * (ray * sky_k) + u.sunc.rgb * (ph * llast)) * (T * am);\n"
 	"      T *= 1.0 - am;\n"
-	"      ot = T;\n"
+	"      td.x = T;\n"
 	"    }\n"
 	"    if (u.lt.z > 0.0 && u.fv.x > 0.0) o += air_lamps(u.lt, fp, u.cam.xyz, dir, dist, u.fv.x, u.fv.y, u.p.x, u.p.y);\n"
 	"  }\n"
-	"  oc = vec4(any(isnan(o)) || any(isinf(o)) ? vec3(0.0) : o, dist);\n"
+	/*
+	 * Far walls and sky share a distance at the fog limit. Keep the
+	 * shafts in alpha so the full-size depth can pick them alone for
+	 * the sky. Without the volume, alpha still holds the distance.
+	 */
+	"  vec4 light = vec4(o, vol ? L * ph : dist);\n"
+	"  light = mix(light, vec4(0.0), isnan(light));\n"
+	"  oc = mix(light, vec4(0.0), isinf(light));\n"
 	"}\n"
 	"#elif defined(SHAFT_RESOLVE)\n"
 	"// over frames: this frame's march and last frame's result where this texel's point was then, clamped to this frame's\n"
@@ -17591,36 +17689,32 @@ static const char SHAFT_GLSL[] =
 	"  ivec2 p = ivec2(gl_FragCoord.xy), hi = ivec2(u.lo.xy) - 1;\n"
 	"  vec4 c = texelFetch(t1, p, 0);\n"
 	"  if (u.hist.x <= 0.0) { oc = c; return; }\n"
-	"  vec3 mn = c.rgb, mx = c.rgb;\n"
+	"  vec4 mn = c, mx = c;\n"
 	"  for (int k = 0; k < 9; ++k) {\n"
 	"    if (k == 4) continue;\n"
-	"    vec3 v = texelFetch(t1, clamp(p + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), hi), 0).rgb;\n"
+	"    ivec2 q = clamp(p + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), hi);\n"
+	"    vec4 v = texelFetch(t1, q, 0);\n"
 	"    mn = min(mn, v), mx = max(mx, v);\n"
 	"  }\n"
 	"  vec2 fp = u.vp.xy + (vec2(p) + 0.5) * (u.vp.zw * u.lo.zw);\n"
 	"  float dist;\n"
 	"  vec3 dir = su_dir(fp, texelFetch(t0, ivec2(clamp(fp, u.vp.xy, u.vp.xy + u.vp.zw - 1.0)), 0).r, dist);\n"
-	"  vec4 pc = u.pvp * vec4(u.cam.xyz + dir * c.a - u.pcam.xyz, 1.0);\n"
+	"  vec4 pc = u.pvp * vec4(u.cam.xyz + dir * dist - u.pcam.xyz, 1.0);\n"
 	"  if (pc.w <= 1e-4) { oc = c; return; }\n"
 	"  vec2 uv = vec2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);\n"
 	"  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { oc = c; return; }\n"
-	"  vec3 h = clamp(texture(t2, uv).rgb, mn, mx);\n"
-	"  oc = vec4(mix(c.rgb, h, u.hist.y), c.a);\n"
+	"  vec4 h = clamp(texture(t2, uv), mn, mx);\n"
+	"  oc = mix(c, h, u.hist.y);\n"
+	"  if (u.wind.w <= 0.5) oc.a = c.a;\n"
 	"}\n"
-	"#else\n"
-	"// onto the scene (screen-blended): the four small texels round each pixel, weighted by how near they are and how\n"
-	"// alike in distance; t0 the scene's depth, t1 the resolved shafts, t2 what got through (the fog volume's)\n" PBR_SKY_GLSL
+	"#else\n" AIR_GLSL PBR_SKY_GLSL
+	/* The scene depth selects shafts for the sky and fog for surfaces. */
 	"void main() {\n"
 	"  vec2 fp = gl_FragCoord.xy;\n"
 	"  float d0 = texelFetch(t0, ivec2(fp), 0).r, dist;\n"
-	"  bool sky = d0 >= 0.99999;\n"
-	"  if (sky) {\n"
-	"    dist = u.cam.w;\n"
-	"  } else {\n"
-	"    vec2 n = vec2((fp.x - u.vp.x) / u.vp.z * 2.0 - 1.0, 1.0 - (fp.y - u.vp.y) / u.vp.w * 2.0);\n"
-	"    vec4 w = u.ivp * vec4(n, d0, 1.0);\n"
-	"    dist = min(length(w.xyz / w.w), u.cam.w);\n"
-	"  }\n"
+	"  bool vol = u.wind.w > 0.5, sky = d0 >= 0.99999;\n"
+	"  bool beams = vol && sky && u.hist.z >= 0.0;\n"
+	"  vec3 dir = su_dir(fp, d0, dist);\n"
 	"  vec2 h = (fp - u.vp.xy) * (u.lo.xy / u.vp.zw) - 0.5;\n"
 	"  ivec2 b = ivec2(floor(h)), hi = ivec2(u.lo.xy) - 1;\n"
 	"  vec2 fr = h - vec2(b);\n"
@@ -17628,23 +17722,31 @@ static const char SHAFT_GLSL[] =
 	"  for (int k = 0; k < 4; ++k) {\n"
 	"    ivec2 o = ivec2(k & 1, k >> 1), q = clamp(b + o, ivec2(0), hi);\n"
 	"    vec4 t = texelFetch(t1, q, 0);\n"
+	"    vec2 td = vol ? texelFetch(t2, q, 0).rg : vec2(1.0, t.a);\n"
 	"    float w = (o.x != 0 ? fr.x : 1.0 - fr.x) * (o.y != 0 ? fr.y : 1.0 - fr.y) + 1e-3;\n"
-	"    w *= exp(-abs(t.a - dist) / (0.05 * dist + 0.5));\n"
-	"    sum += t.rgb * w, ws += w;\n"
-	"    if (u.wind.w > 0.5) tsum += texelFetch(t2, q, 0).r * w;\n"
+	"    w *= exp(-abs(td.y - dist) / (0.05 * dist + 0.5));\n"
+	"    sum += (beams ? u.sunc.rgb * t.a : t.rgb) * w;\n"
+	"    ws += w, tsum += td.x * w;\n"
+	"  }\n"
+	/* All four rays can miss a thin object. Use its own depth. */
+	"  if (vol && ws <= 1e-6 && u.hist.z >= 0.0) {\n"
+	"    float mu = dot(dir, u.sun.xyz);\n"
+	"    float ray = 0.75 * (1.0 + mu * mu);\n"
+	"    vec3 light = u.sunc.rgb * su_phase(u.sunc.w, mu);\n"
+	"    tsum = exp(-air_tau(u.p.x, u.p.y, dir, dist));\n"
+	"    sum = (light + (sky ? vec3(0.0) : u.airc.rgb * ray)) * (1.0 - tsum);\n"
+	"    ws = 1.0;\n"
 	"  }\n"
 	"  vec3 c = ws > 1e-6 ? sum / ws : vec3(0.0);\n"
 	"  if (u.hist.z != 0.0) { oc = vec4(clamp(c * abs(u.hist.z), 0.0, 1.0), 1.0); return; } // shafts_debug: the term alone\n"
-	"  if (u.wind.w > 0.5) { // the fog volume: the scene dimmed by the air, what it scatters added (premultiplied over)\n"
+	"  if (vol) {\n"
 	"    if (sky && u.fs.y > 0.5) {\n"
-	"      float sd;\n"
-	"      vec3 sdir = su_dir(fp, d0, sd);\n"
-	"      vec3 scol = pbr_eval_sky(sdir, u.sun.xyz, u.fs.z);\n"
+	"      vec3 scol = pbr_eval_sky(dir, u.sun.xyz, u.fs.z);\n"
 	"      oc = vec4(scol + max(c, 0.0), 1.0);\n"
 	"      return;\n"
 	"    }\n"
-	"    float a = sky ? 0.0 : clamp(1.0 - (ws > 1e-6 ? tsum / ws : 1.0), 0.0, 1.0);\n"
-	"    float r = u.hist.w > 0.0 ? 0.0 : (fract(sin(dot(fp, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;\n"
+	"    float a = sky ? 0.0 : clamp(1.0 - tsum / ws, 0.0, 1.0);\n"
+	"    float r = u.hist.w > 0.0 ? 0.0 : air_dither(fp) / 255.0;\n"
 	"    oc = vec4(max(c + r, 0.0), a);\n"
 	"    return;\n"
 	"  }\n"
@@ -17688,8 +17790,9 @@ static struct {
 		*h1; /* the depth of field at half size: colour and circle; gathered */
 	GfxTex *sh,
 		*shist[2]; /* the shafts at a third or a fifth of the size: this frame's march, the resolved two */
-	GfxTex *sht; /* what gets through, as marched (the fog volume's) */
+	GfxTex *sht; /* transmittance and distance for this frame */
 	int shist_at; /* which of shist[] the last frame wrote */
+	int sh_volume; /* history alpha holds the shafts */
 	uint64_t sh_serial; /* that frame (0: none) */
 	float sh_pvp[16],
 		sh_pcam[3]; /* its view's turn times projection, its camera */
@@ -17750,8 +17853,8 @@ static int post_init(VkFormat scene_fmt)
 			g_post.coc = post_pipeline("DOF_COC", F16, 0);
 			g_post.gather = post_pipeline("DOF_GATHER", F16, 0);
 			/*
-			 * The march: two targets, the in-scatter and distance,
-			 * and what gets through
+			 * Only the light is filtered over time. Keep the
+			 * distance and transmittance together.
 			 */
 			VkShaderModule fs = compile_with(
 				"#define SHAFT_MARCH\n", SHAFT_GLSL, 1);
@@ -17760,8 +17863,9 @@ static int post_init(VkFormat scene_fmt)
 					VK_DYNAMIC_STATE_VIEWPORT,
 					VK_DYNAMIC_STATE_SCISSOR
 				};
-				const VkFormat mf[2] = { F16,
-							 VK_FORMAT_R16_SFLOAT };
+				const VkFormat mf[2] = {
+					F16, VK_FORMAT_R16G16_SFLOAT
+				};
 				VkPipelineColorBlendAttachmentState b[2] = {
 					fs_blend(0), fs_blend(0)
 				};
@@ -17976,8 +18080,7 @@ static float fog_at_cam(float sigma, float cam_y)
 /* The haze's density at the fixed height */
 static float fog_sigma(const GfxScene *s)
 {
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								600.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
 	fog_end = fminf(fmaxf(fog_end, 20.0f), 3000.0f);
 	float k = fmaxf(g_fxs.fog_density, 0.0f) * 3.2f /
 		  fog_end; /* exp(-3.2): 4% */
@@ -18054,16 +18157,19 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	      vh = (float)s->vp[3];
 	if (vw < 16 || vh < 16 || vx + vw > ct->w || vy + vh > ct->h)
 		vx = vy = 0, vw = (float)ct->w, vh = (float)ct->h;
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								600.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
 	u.cam[0] = iv[12], u.cam[1] = iv[13], u.cam[2] = iv[14],
 	u.cam[3] = fminf(fmaxf(fog_end, 20.0f), 3000.0f) * 1.5f;
 	/*
-	 * Toward the sun (or moon) in world space. The scene's is in camera
-	 * space.
+	 * Toward the sun (or moon) in world space: the zone's, or else the
+	 * scene's, which is in camera space.
 	 */
 	float sd[3] = { 0, -1, 0 };
-	if (s->sun_dir[3] != 0.0f)
+
+	if (zone_lit()) {
+		if (g_zl.l.dir[3] > 0.0f)
+			memcpy(sd, g_zl.l.dir, sizeof(sd));
+	} else if (s->sun_dir[3] != 0.0f)
 		for (int j = 0; j < 3; ++j)
 			sd[j] = s->sun_dir[0] * iv[j] +
 				s->sun_dir[1] * iv[4 + j] +
@@ -18080,11 +18186,12 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	int shafts = g_fxs.post_shafts > 0.0f && g_shd.zmap &&
 		     g_shd.cframe == g_serial && g_shd.u.dir[3] > 0.0f;
 	float up = fmaxf(-u.sun[1], 0.0f), low = 1.0f - up;
+	const float *zs = scene_sun(s, NULL);
+
 	for (int c = 0; c < 3; ++c)
-		u.sunc[c] = shafts || s->sun_dir[3] == 0.0f ?
-				    0.0f :
-				    fmaxf(s->sun_color[c], 0.0f) *
-					    (0.15f + 0.6f * low * low);
+		u.sunc[c] = shafts || !zs ? 0.0f :
+					    fmaxf(zs[c], 0.0f) *
+						    (0.15f + 0.6f * low * low);
 	/* The mist round a lamp uses its own density, not the haze's. */
 	u.p[0] = fog_at_cam(fog_sigma(s), u.cam[1]),
 	u.p[1] = fmaxf(g_fxs.fog_thin, 0.0f),
@@ -18134,15 +18241,15 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 		    g_post.shist[0]->w != lw || g_post.shist[0]->h != lh ||
 		    g_post.shist[1]->w != lw || g_post.shist[1]->h != lh;
 	if (!fx_tex(&g_post.sh, F16, lw, lh, GFX_USE_RT, 1) ||
-	    !fx_tex(&g_post.sht, VK_FORMAT_R16_SFLOAT, lw, lh, GFX_USE_RT, 1) ||
+	    !fx_tex(&g_post.sht, VK_FORMAT_R16G16_SFLOAT, lw, lh, GFX_USE_RT,
+		    1) ||
 	    !fx_tex(&g_post.shist[0], F16, lw, lh, GFX_USE_RT, 1) ||
 	    !fx_tex(&g_post.shist[1], F16, lw, lh, GFX_USE_RT, 1))
 		return;
 	memcpy(u.m, g_shd.u.m, sizeof u.m),
 		memcpy(u.cas, g_shd.u.cas, sizeof u.cas);
 	/* The haze: as thick as the game's fog, thicker the nearer its end */
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								1000.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 1000.0f;
 	fog_end = fminf(fmaxf(fog_end, 30.0f), 3000.0f);
 	memcpy(u.cam, g_shd.u.cam, 12);
 	u.cam[3] = fminf(fmaxf(g_fxs.shafts_dist, 10.0f), fog_end * 1.5f);
@@ -18154,9 +18261,10 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 	 * are drawn, strongest with the light low
 	 */
 	float sc[3] = { 1.0f, 0.95f, 0.85f };
-	if (s->sun_dir[3] != 0.0f)
-		sc[0] = s->sun_color[0], sc[1] = s->sun_color[1],
-		sc[2] = s->sun_color[2];
+	const float *zs = scene_sun(s, NULL);
+
+	if (zs)
+		memcpy(sc, zs, sizeof(sc));
 	float up = fmaxf(-u.sun[1], 0.0f), low = 1.0f - up;
 	float k =
 		g_fxs.post_shafts * g_shd.u.info[2] *
@@ -18238,7 +18346,7 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 	float jx = u.cam[0] - g_post.sh_pcam[0],
 	      jy = u.cam[1] - g_post.sh_pcam[1],
 	      jz = u.cam[2] - g_post.sh_pcam[2];
-	int have = !fresh && g_post.sh_serial &&
+	int have = !fresh && g_post.sh_serial && g_post.sh_volume == vol &&
 		   g_post.sh_serial + 1 == g_serial &&
 		   jx * jx + jy * jy + jz * jz < 25.0f && !cam_cut();
 	memcpy(u.pvp, g_post.sh_pvp, 64), memcpy(u.pcam, g_post.sh_pcam, 12);
@@ -18267,8 +18375,11 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 	if (comp)
 		post_pass(color, 1, comp, fv, &u, sizeof u, comp_in, comp_s,
 			  tag);
-	g_post.shist_at ^= 1, g_post.sh_serial = g_serial;
-	memcpy(g_post.sh_pvp, VP, 64), memcpy(g_post.sh_pcam, u.cam, 12);
+	g_post.shist_at ^= 1;
+	g_post.sh_volume = vol;
+	g_post.sh_serial = g_fxs.shafts_debug < 0.0f ? 0 : g_serial;
+	memcpy(g_post.sh_pvp, VP, 64);
+	memcpy(g_post.sh_pcam, u.cam, 12);
 }
 
 static VkPipeline glow_depth_pipeline(VkFormat df, int stencil)
@@ -19438,7 +19549,9 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 				gfx_normalize3(g_fx.sunw);
 			}
 			g_fx.sunw_seen = g_serial;
-			fx_ease(g_fx.suncol, s->sun_color, 3, 0.1f);
+			const float *zs = scene_sun(s, NULL);
+
+			fx_ease(g_fx.suncol, zs ? zs : s->sun_color, 3, 0.1f);
 		}
 		/*
 		 * Keep the sun for whatever wants it: its shadows, the god rays
@@ -19472,12 +19585,15 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 					fminf(fmaxf((e - 0.05f) / 0.15f, 0.0f),
 					      1.0f);
 			if (own) {
-				float dl = 0.2126f * s->sun_color[0] +
-					   0.7152f * s->sun_color[1] +
-					   0.0722f * s->sun_color[2];
-				float al = 0.2126f * s->ambient[0] +
-					   0.7152f * s->ambient[1] +
-					   0.0722f * s->ambient[2];
+				static const float none[3];
+				const float *amb, *zs = scene_sun(s, &amb);
+
+				if (!zs)
+					zs = none;
+				float dl = 0.2126f * zs[0] + 0.7152f * zs[1] +
+					   0.0722f * zs[2];
+				float al = 0.2126f * amb[0] + 0.7152f * amb[1] +
+					   0.0722f * amb[2];
 				float r = dl / fmaxf(dl + al, 1e-3f);
 				float want = fminf(
 					fmaxf((r - g_fxs.sun_direct) / 0.3f,
@@ -21144,6 +21260,58 @@ static int dev_has(VkPhysicalDevice d, const char *name)
 	return has;
 }
 
+/*
+ * Vulkan 1.4.370 dropped the portability subset. Older layers require it
+ * when advertised. The validation layer can differ from the build headers.
+ */
+static uint32_t portability_spec(const char *layer)
+{
+	uint32_t n = 0, version = VK_HEADER_VERSION_COMPLETE;
+	VkLayerProperties *props;
+
+	if (!layer ||
+	    vkEnumerateInstanceLayerProperties(&n, NULL) != VK_SUCCESS || !n)
+		return version;
+	props = calloc(n, sizeof(*props));
+	if (!props)
+		return version;
+	if (vkEnumerateInstanceLayerProperties(&n, props) == VK_SUCCESS) {
+		for (uint32_t i = 0; i < n; ++i) {
+			if (!strcmp(props[i].layerName, layer)) {
+				version = props[i].specVersion;
+				break;
+			}
+		}
+	}
+	free(props);
+	return version;
+}
+
+/*
+ * VkPhysicalDevicePortabilitySubsetFeaturesKHR is missing from newer
+ * headers. Older drivers write the full structure when queried.
+ */
+#define PORTABILITY_FEATURES_KHR ((VkStructureType)1000163000)
+struct portability_features {
+	VkStructureType sType;
+	void *pNext;
+	VkBool32 constantAlphaColorBlendFactors;
+	VkBool32 events;
+	VkBool32 imageViewFormatReinterpretation;
+	VkBool32 imageViewFormatSwizzle;
+	VkBool32 imageView2DOn3DImage;
+	VkBool32 multisampleArrayImage;
+	VkBool32 mutableComparisonSamplers;
+	VkBool32 pointPolygons;
+	VkBool32 samplerMipLodBias;
+	VkBool32 separateStencilMaskRef;
+	VkBool32 shaderSampleRateInterpolationFunctions;
+	VkBool32 tessellationIsolines;
+	VkBool32 tessellationPointMode;
+	VkBool32 triangleFans;
+	VkBool32 vertexAttributeAccessBeyondStride;
+};
+
 /* Whether the loader lists instance extension name. */
 static int inst_has(const char *name)
 {
@@ -21392,8 +21560,16 @@ int gfx_init(void *window, int vsync)
 	VkPhysicalDeviceFeatures2 have2 = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
 	};
+	const char *layer = ici.enabledLayerCount ? layers[0] : NULL;
+	int subset = dev_has(g_phys, "VK_KHR_portability_subset") &&
+		     portability_spec(layer) <
+			     VK_MAKE_API_VERSION(0, 1, 4, 370);
+	struct portability_features have_port = { PORTABILITY_FEATURES_KHR };
+
 	have2.pNext = &have12;
 	have12.pNext = &have_as, have_as.pNext = &have_rq;
+	if (subset)
+		have_rq.pNext = &have_port;
 	vkGetPhysicalDeviceFeatures2(g_phys, &have2);
 	/*
 	 * Ray tracing (rt_capture): ray queries over acceleration structures,
@@ -21465,8 +21641,8 @@ int gfx_init(void *window, int vsync)
 			have12.descriptorBindingPartiallyBound &&
 			have12.runtimeDescriptorArray &&
 			have12.shaderSampledImageArrayNonUniformIndexing &&
-			max_si >= 1024 + BINDLESS_CUBE_MAX + 16 &&
-			max_sp >= 64 + 8;
+			max_si >= BINDLESS_TEX_MIN + BINDLESS_CUBE_MAX + 16 &&
+			max_sp >= BINDLESS_SAMP_MIN + 8;
 		if (bindless_ok) {
 			uint32_t si_avail = max_si - BINDLESS_CUBE_MAX - 16;
 			uint32_t sp_avail = max_sp - 8;
@@ -21503,6 +21679,8 @@ int gfx_init(void *window, int vsync)
 	};
 	en13.dynamicRendering = VK_TRUE;
 	en13.synchronization2 = VK_TRUE;
+	/* glslang can lower discard to OpDemoteToHelperInvocation. */
+	en13.shaderDemoteToHelperInvocation = VK_TRUE;
 	en13.pNext = g_has_rt ? &en_as : NULL;
 	VkPhysicalDeviceVulkan12Features en12 = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
@@ -21536,9 +21714,17 @@ int gfx_init(void *window, int vsync)
 	qi.pQueuePriorities = &prio;
 	const char *dext[8] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
 	uint32_t ndext = 1;
-	/* a driver over another API must have its limits enabled */
-	if (dev_has(g_phys, "VK_KHR_portability_subset"))
+	struct portability_features en_port = { PORTABILITY_FEATURES_KHR };
+
+	if (subset) {
 		dext[ndext++] = "VK_KHR_portability_subset";
+		en_port.imageViewFormatSwizzle =
+			have_port.imageViewFormatSwizzle;
+		en_port.mutableComparisonSamplers =
+			have_port.mutableComparisonSamplers;
+		en_port.pNext = en2.pNext;
+		en2.pNext = &en_port;
+	}
 	if (g_surface)
 		dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 	g_has_timing &= g_surface != VK_NULL_HANDLE;

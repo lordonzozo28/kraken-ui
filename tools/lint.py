@@ -125,10 +125,11 @@ def sha256_of(path):
 
 def setup():
     """Installs pinned clang-format and pylint, and fetches checkpatch."""
-    if not os.path.exists(VENV_DIR):
-        venv.create(VENV_DIR, with_pip=True)
     bindir = 'Scripts' if os.name == 'nt' else 'bin'
-    pip = os.path.join(VENV_DIR, bindir, 'pip')
+    pip = os.path.join(VENV_DIR, bindir,
+                       'pip.exe' if os.name == 'nt' else 'pip')
+    if not os.path.exists(pip):
+        venv.create(VENV_DIR, with_pip=True, clear=True)
     subprocess.run([pip, 'install', '-q', '-r', REQUIREMENTS], check=True)
 
     os.makedirs(CHECKPATCH_DIR, exist_ok=True)
@@ -205,7 +206,12 @@ def changed_lines(base, prefixes):
     Covers commits since the merge base and uncommitted edits. Untracked
     files count as wholly changed (value None).
     """
-    merge_base = git('merge-base', base, 'HEAD').strip()
+    try:
+        merge_base = git('merge-base', base, 'HEAD').strip()
+    except subprocess.CalledProcessError as e:
+        raise SystemExit(
+            f'cannot compare with {base}: a clone of one branch, or with '
+            '--depth, lacks it. Fetch it, or use --base REF or --all.') from e
     diff = git('diff', '-U0', '--no-color', '--no-ext-diff',
                '--diff-filter=AM', merge_base)
     changes = {}

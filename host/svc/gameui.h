@@ -44,10 +44,40 @@ void gameui_watch(const char *name);
 /* 1 if a watched window drew in the last quarter second, else 0. */
 int gameui_window_up(const char *name);
 /*
+ * Draws the compass with its anchor at x, y in interface pixels. The
+ * compass sits about 68 left of x and 60 above y, the clock 26 below y.
+ * x below 0 gives the game back its own place.
+ */
+void gameui_compass_at(int x, int y);
+/*
+ * Where a stand-in for the compass, such as a minimap, goes: its left edge
+ * and its bottom, as parts of the game's width and height. The touch
+ * layout sets it beside the stick. left below 0: no place is set.
+ * gameui_compass_spot returns 1 and the place when one is set.
+ */
+void gameui_compass_spot_set(float left, float bottom);
+int gameui_compass_spot(float *left, float *bottom);
+/*
  * Gets the text a muted lobby window draws: its name, the line's number in
  * this draw, and the guest address of the Shift-JIS text.
  */
 void gameui_text_sink(void (*fn)(const char *name, int n, uint32_t text));
+/*
+ * Decides the windows nothing else has an opinion on, after the tests and
+ * the hide list. NULL for none.
+ */
+void gameui_set_rest(int (*fn)(const char *name, uint32_t win));
+/*
+ * Gets each sprite a muted window draws: the window, the sprite, both guest
+ * addresses, where it goes in interface pixels, and its colour. The sprite
+ * is 0 once, before the window's first.
+ */
+void gameui_sprite_sink(void (*fn)(uint32_t win, uint32_t sprite, int x, int y,
+				   uint32_t colour));
+
+/* The same for lines of the chat's font: n bytes of text, or 0 for all. */
+void gameui_line_sink(void (*fn)(uint32_t win, int x, int y, uint32_t text,
+				 int n, uint32_t colour));
 
 /* Reads FFXI_HIDE_WINDOWS and FFXI_WINDOW_NAMES (svc_init). */
 void gameui_init(void);

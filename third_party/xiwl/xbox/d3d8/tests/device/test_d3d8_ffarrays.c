@@ -149,6 +149,8 @@ static const Room g_rooms[] = {
                       {0.05f, 0.05f, 0.05f}, {0.05f, 0.05f, 0.05f}, {0.05f, 0.05f, 0.05f}}, {0, 0, 0}},
     // 5: room 2 with the sun's ambient red 1.3: red's A 1.49 (past 1, its B 2.99), green's B 1.32, blue's 1.01
     {0xFF303030u, 2, {SUN, {0.3f, 0.3f, 0.4f}}, {1.3f, 0.0f, 0.0f}},
+    // 6: a light of 30 and a dim one: past any split COLOR0 has room for
+    {0xFF202020u, 2, {{30.0f, 24.0f, 6.0f}, {0.1f, 0.1f, 0.1f}}, {0, 0, 0}},
 };
 
 // which switch a run's `old` turns on
@@ -903,6 +905,14 @@ TEST lightheadroom_the_sun_with_the_material_split_or_the_processors(void) {
     g_clamp = true;
     CHECK_CALL(room_lit(&c, SW_LIGHTHEADROOM, false, false, "the material's, eight lights, lightclamp"));
     g_clamp = false;
+    // (a light of 30: the processor's; with splitcap GX's, held to seven slots, darker where it grazes)
+    c.room = 6;
+    CHECK_CALL(room_refused(&c, false));
+    wl_d3d8_set_split_cap(true);
+    CHECK_CALL(room_lit(&c, SW_LIGHTHEADROOM, false, true, "the material's, a light of 30, splitcap"));
+    wl_d3d8_set_split_cap(false);
+    ASSERT(g_diff.brighter <= 3u);
+    ASSERT(g_diff.apart < 4.0);
     ASSERT(g_diff.worst <= 4u);
     ASSERT(g_diff.apart < 0.15);
     PASS();

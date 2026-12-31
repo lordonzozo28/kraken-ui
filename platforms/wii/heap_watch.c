@@ -11,13 +11,19 @@
  */
 #include "heap_watch.h"
 
+#include <errno.h>
 #include <malloc.h>
+#include <reent.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <gccore.h>
 #include <ogc/machine/processor.h>
+
+#include "mmu_wii.h"
 
 static uint32_t g_failed;
 static size_t g_failed_bytes, g_largest_failed;
@@ -129,33 +135,144 @@ static void note_failure(const char *what, size_t n, void *caller)
 			what, (unsigned int)n, caller, (unsigned int)k);
 }
 
+/*
+ * The live blocks by size, to tell a leak from a heap in pieces. strdup's
+ * blocks are counted at their free alone, so a class may read a little low.
+ */
+static const uint32_t SIZE_TOP[] = { 64, 256, 1024, 4096, 16384, UINT32_MAX };
+#define SIZES ARRAY_SIZE(SIZE_TOP)
+static int32_t g_live_n[SIZES], g_live_bytes[SIZES];
+
+static void live_count(void *p, int32_t sign)
+{
+	if (!p)
+		return;
+	const uint32_t n = (uint32_t)malloc_usable_size(p);
+	uint32_t k = 0;
+
+	while (n > SIZE_TOP[k])
+		++k;
+	__atomic_fetch_add(&g_live_n[k], sign, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&g_live_bytes[k], sign * (int32_t)n,
+			   __ATOMIC_RELAXED);
+}
+
+void xi_heap_text(char *out, size_t cap)
+{
+	const struct mallinfo mi = mallinfo();
+	struct XiHeapRoom r;
+	size_t n;
+
+	xi_heap_room(&r);
+	n = (size_t)snprintf(
+		out, cap,
+		"[heap] C heap: %u KB in use, %u KB free inside it in %u pieces, MEM2 %u KB unclaimed; live blocks up to 64 bytes, 256, 1 KB, 4 KB, 16 KB, larger:",
+		(unsigned int)mi.uordblks >> 10,
+		(unsigned int)mi.fordblks >> 10, (unsigned int)mi.ordblks,
+		(unsigned int)(r.unclaimed2 >> 10));
+	for (uint32_t k = 0; k < SIZES && n < cap; ++k)
+		n += (size_t)snprintf(out + n, cap - n, " %d KB in %d%s",
+				      (int)(g_live_bytes[k] / 1024),
+				      (int)g_live_n[k],
+				      k + 1 < SIZES ? "," : "");
+}
+
+/*
+ * The last of MEM2 is for small requests. Large ones are caches and draw
+ * buffers that cope with a refusal, and many small ones do not. So the heap
+ * may not grow by a large step into the last SMALL_KEEP bytes.
+ */
+#define SMALL_KEEP (128u << 10)
+#define LARGE_STEP (16u << 10)
+#define SBRK_WAIT_MS 500u
+void *__real__sbrk_r(struct _reent *r, ptrdiff_t step);
+void *__wrap__sbrk_r(struct _reent *r, ptrdiff_t step)
+{
+	const uintptr_t left =
+		(uintptr_t)SYS_GetArena2Hi() - (uintptr_t)SYS_GetArena2Lo();
+
+	if (step > (ptrdiff_t)LARGE_STEP &&
+	    left < (uintptr_t)step + SMALL_KEEP) {
+		r->_errno = ENOMEM;
+		return (void *)-1;
+	}
+	/* the pager may have borrowed what the heap needs (page_lend.h) */
+	for (;;) {
+		const uint32_t level = IRQ_Disable();
+		const uintptr_t end = (uintptr_t)SYS_GetArena2Lo() + step;
+
+		if (step <= 0 || xi_mmu_lend_low() >= end) {
+			void *p = __real__sbrk_r(r, step);
+
+			IRQ_Restore(level);
+			return p;
+		}
+		IRQ_Restore(level);
+		/* malloc's lock is held, which the pager's thread may want */
+		if (!level || !xi_mmu_lend_back(end, SBRK_WAIT_MS)) {
+			r->_errno = ENOMEM;
+			return (void *)-1;
+		}
+	}
+}
+
+/*
+ * Before an allocation and outside malloc's lock: what the pager borrowed goes
+ * back, with room to spare for newlib's own calls, which do not come here.
+ */
+#define ROOM_SPARE (256u << 10)
+#define ROOM_MOST (16u << 20) /* no allocation is this large */
+#define ROOM_WAIT_MS 5000u /* longer than the card holds the pager */
+
+static void room_for(size_t n)
+{
+	const uintptr_t end = (uintptr_t)SYS_GetArena2Lo() + n + ROOM_SPARE;
+
+	if (__builtin_expect(xi_mmu_lend_low() >= end, 1))
+		return;
+	const uint32_t level = IRQ_Disable();
+
+	IRQ_Restore(level);
+	if (level && n < ROOM_MOST)
+		xi_mmu_lend_back(end, ROOM_WAIT_MS);
+}
+
 void *__wrap_malloc(size_t n)
 {
+	room_for(n);
 	void *p = __real_malloc(n);
 
 	if (!p && n)
 		note_failure("malloc", n, __builtin_return_address(0));
 	low_note();
+	live_count(p, 1);
 	big_add(p, n, __builtin_return_address(0), FROM1);
 	return p;
 }
 void *__wrap_calloc(size_t n, size_t m)
 {
+	room_for(n * m);
 	void *p = __real_calloc(n, m);
 
 	if (!p && n && m)
 		note_failure("calloc", n * m, __builtin_return_address(0));
 	low_note();
+	live_count(p, 1);
 	big_add(p, n * m, __builtin_return_address(0), FROM1);
 	return p;
 }
 void *__wrap_realloc(void *q, size_t n)
 {
+	live_count(q, -1);
+	room_for(n);
 	void *p = __real_realloc(q, n);
 
-	if (!p && n)
+	if (!p && n) {
 		note_failure("realloc", n, __builtin_return_address(0));
+		live_count(q, 1);
+	}
 	low_note();
+	live_count(p, 1);
 	if (p || !n) {
 		big_remove(q);
 		big_add(p, n, __builtin_return_address(0), FROM1);
@@ -164,29 +281,75 @@ void *__wrap_realloc(void *q, size_t n)
 }
 void *__wrap_memalign(size_t a, size_t n)
 {
+	room_for(n + a);
 	void *p = __real_memalign(a, n);
 
 	if (!p && n)
 		note_failure("memalign", n, __builtin_return_address(0));
 	low_note();
+	live_count(p, 1);
 	big_add(p, n, __builtin_return_address(0), FROM1);
 	return p;
 }
 /* newlib's aligned_alloc calls _memalign_r directly, not memalign. */
 void *__wrap_aligned_alloc(size_t a, size_t n)
 {
+	room_for(n + a);
 	void *p = __real_aligned_alloc(a, n);
 
 	if (!p && n)
 		note_failure("aligned_alloc", n, __builtin_return_address(0));
 	low_note();
+	live_count(p, 1);
 	big_add(p, n, __builtin_return_address(0), FROM1);
 	return p;
 }
 void __wrap_free(void *p)
 {
 	big_remove(p);
+	live_count(p, -1);
 	__real_free(p);
+}
+
+/*
+ * libogc's SYS_Report prints a long text from a larger buffer. Refused one, it
+ * prints the text's length from its first 256 bytes, and turns every newline
+ * byte it passes into a return, in the blocks after them too. So it gets
+ * pieces that fit.
+ */
+#define REPORT_PIECE 240u
+void __real_SYS_Report(const char *fmt, ...);
+void __wrap_SYS_Report(const char *fmt, ...)
+	__attribute__((format(printf, 1, 2)));
+void __wrap_SYS_Report(const char *fmt, ...)
+{
+	char first[REPORT_PIECE + 1], *all = NULL;
+	va_list ap;
+
+	va_start(ap, fmt);
+	const int n = vsnprintf(first, sizeof(first), fmt, ap);
+
+	va_end(ap);
+	if (n >= (int)sizeof(first)) {
+		all = __real_malloc((size_t)n + 1u);
+		if (all) {
+			va_start(ap, fmt);
+			vsnprintf(all, (size_t)n + 1u, fmt, ap);
+			va_end(ap);
+		}
+	}
+	const char *text = all ? all : first;
+
+	for (size_t left = strlen(text); left;) {
+		const size_t k = left < REPORT_PIECE ? left : REPORT_PIECE;
+
+		__real_SYS_Report("%.*s", (int)k, text);
+		text += k;
+		left -= k;
+	}
+	if (n >= (int)sizeof(first) && !all)
+		__real_SYS_Report("...\n");
+	__real_free(all);
 }
 
 void *xi_mem1_take(uint32_t bytes, uint32_t keep)

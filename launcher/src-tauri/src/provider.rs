@@ -54,6 +54,9 @@ mod ffi {
         let ctx = unsafe { &*(ctx as *const Ctx) };
         let (event, json) = unsafe { (text(event), text(json)) };
         let data = serde_json::from_str::<Value>(&json).unwrap_or(Value::Null);
+        // the update's progress reaches the window only as often as it can take it
+        // (installer::PROGRESS_EVERY). The phone's notification still sees every event.
+        let to_window = event != "update-progress" || update_due();
         // the launcher's own: the status line and the update's progress bars
         match event.as_str() {
             "state" => {
@@ -68,11 +71,27 @@ mod ffi {
                 crate::android_game::update_progress(&data);
                 #[cfg(target_os = "ios")]
                 crate::ios_game::update_progress(&data);
-                let _ = ctx.app.emit("update-progress", data.clone());
+                if to_window {
+                    let _ = ctx.app.emit("update-progress", data.clone());
+                }
             }
             _ => {}
         }
-        let _ = ctx.app.emit("provider-event", json!({ "event": event, "data": data }));
+        if to_window {
+            let _ = ctx.app.emit("provider-event", json!({ "event": event, "data": data }));
+        }
+    }
+
+    /// Whether an update-progress event goes to the window. One per installer::PROGRESS_EVERY: the
+    /// update's end shows when its call returns.
+    fn update_due() -> bool {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= crate::installer::PROGRESS_EVERY) {
+            *last = Some(std::time::Instant::now());
+            return true;
+        }
+        false
     }
 
     extern "C" fn secret_get(_: *mut c_void, key: *const c_char) -> *mut c_char {
@@ -199,6 +218,18 @@ pub fn extends_lsb() -> bool {
         .and_then(|l| l.manifest.get("extends"))
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|k| k == "lsb"))
+}
+
+/// Whether the provider holds a session for each account, rather than one in all.
+pub fn many_sessions() -> bool {
+    loaded().is_some_and(|l| l.manifest["sessions"] == "many")
+}
+
+/// Ends the sessions no longer in use: all but those of the accounts in `keep`.
+pub fn sign_out_others(keep: &[String]) {
+    if many_sessions() {
+        let _ = call("signout", json!({ "keep": keep }));
+    }
 }
 
 pub fn available() -> bool {

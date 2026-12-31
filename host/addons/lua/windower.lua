@@ -38,6 +38,9 @@ local traceback = debug.traceback
 local co_create, co_resume, co_status, co_yield, co_running =
     coroutine.create, coroutine.resume, coroutine.status, coroutine.yield, coroutine.running
 local select, type, tostring, tonumber, pairs, ipairs = select, type, tostring, tonumber, pairs, ipairs
+-- Windower's logger library replaces the global error with one that only
+-- prints. The layer's own errors must still throw.
+local error = error
 
 -------------------------------------------------------------------- unsupported
 
@@ -77,10 +80,25 @@ string.unpack = wn.unpack
 package.loaded['pack'] = string
 package.preload['pack'] = function() return string end
 
--- Windower's other native modules are DLLs in its install. They don't exist
--- here, and requiring one fails loudly.
-for _, name in ipairs({ 'ssl.core', 'ssl.context', 'ssl.x509', 'ssl.config' }) do
-    package.preload[name] = function() unsupported("require('" .. name .. "') (Windower's native module)") end
+-- The native half of Windower's ssl library. There is no TLS here, so ssl
+-- loads and every https request returns nil and this message.
+do
+    local function no_tls()
+        unsupported('TLS (ssl)', false)
+        return nil, 'TLS is not supported'
+    end
+    package.preload['ssl.core'] = function()
+        return {
+            create = no_tls,
+            setmethod = function() end,
+            copyright = function() return '' end,
+        }
+    end
+    package.preload['ssl.context'] = function() return { create = no_tls } end
+    package.preload['ssl.x509'] = function() return { load = no_tls } end
+    package.preload['ssl.config'] = function()
+        return { protocols = {}, options = {}, algorithms = {}, curves = {}, capabilities = {} }
+    end
 end
 
 ----------------------------------------------------------------------- windower
@@ -487,9 +505,21 @@ on('text_out', function(e)
 end)
 
 -- keyboard(dik, pressed, flags, blocked)
+-- flags: 1 shift, 2 alt, 4 ctrl, 32 already blocked.
+local key_down = native.input.key_down
+local function key_flags(blocked)
+    return ((key_down(0x2A) or key_down(0x36)) and 1 or 0)
+        + ((key_down(0x38) or key_down(0xB8)) and 2 or 0)
+        + ((key_down(0x1D) or key_down(0x9D)) and 4 or 0)
+        + (blocked and 32 or 0)
+end
+
 on('key', function(e)
     if not has('keyboard') then return end
-    if fire('keyboard', e.key, e.down and true or false, e.flags or 0, e.blocked or false) then
+    -- Windower shows a bound key as not blocked. An addon can bind a key to
+    -- "block", then act on it here.
+    local blocked = e.blocked and not e.bound or false
+    if fire('keyboard', e.key, e.down and true or false, key_flags(blocked), blocked) then
         e.blocked = true
     end
 end)
@@ -570,8 +600,17 @@ on('command', function(e)
 end)
 
 -- Windower sends an ipc message to the other game instances running the same
--- addon, never to the sender. There is one instance here, so nobody gets it.
-function windower.send_ipc_message(msg) end
+-- addon, never to the sender.
+function windower.send_ipc_message(msg)
+    native.addons.ipc(tostring(msg))
+end
+
+do
+    local me = ('windower/' .. info.name):lower()
+    on('ipc', function(e)
+        if e.chunk:lower() == me then fire('ipc message', e.data) end
+    end)
+end
 
 -- send_command takes Windower console syntax. ';' separates commands (not
 -- inside quotes). "wait n" delays the rest. "input <line>" is a line for the
@@ -593,7 +632,7 @@ local function split_commands(s)
 end
 
 local console_unsupported = {
-    setkey = true, keyboard_blockinput = true, wincontrol = true, game_forceclipping = true,
+    keyboard_blockinput = true, wincontrol = true, game_forceclipping = true,
     console_position = true, console_color = true, hideconsole = true, showconsole = true,
     console_toggle = true, screenshot = true, drawdistance = true,
 }
@@ -602,7 +641,7 @@ local run_commands
 run_commands = function(list, from)
     for i = from, #list do
         -- a leading '@' only keeps the command out of the console's echo
-        local cmd = list[i]:match('^%s*@?%s*(.-)%s*$')
+        local cmd, trailing = list[i]:match('^%s*@?%s*(.-)(%s*)$')
         if cmd ~= '' then
             local word, rest = cmd:match('^(%S+)%s*(.*)$')
             local lw = word:lower():gsub('^//', '')
@@ -610,9 +649,15 @@ run_commands = function(list, from)
                 xi.tasks.once(tonumber(rest) or 0, run_commands, list, i + 1)
                 return
             elseif lw == 'input' then
+                -- Shortcuts checks its requeued line byte for byte.
+                if rest ~= '' then rest = rest .. trailing end
                 native.chat.run(rest, 1)
             elseif cmd:sub(1, 1) == '/' and cmd:sub(2, 2) ~= '/' then
                 native.chat.run(cmd, 1)
+            elseif lw == 'setkey' then
+                local key, state = rest:match('^(%S+)%s*(%S*)')
+                local dik = key and native.input.code(key)
+                if dik then native.input.inject(dik, state:lower() ~= 'up') end
             elseif lw == 'unalias' then
                 native.chat.alias('//' .. rest:match('^(%S*)'), nil)
             elseif lw == 'load' or lw == 'unload' or lw == 'reload' then
@@ -705,6 +750,17 @@ end
 
 function windower.dir_exists(path)
     return native.fs.is_dir(path)
+end
+
+-- Addons list a folder with io.popen('dir "<folder>" /b'). Only that command
+-- works. No program is started.
+io.popen = function(cmd)
+    local dir = tostring(cmd):match('^%s*dir%s+"([^"]+)"%s+/b%s*$')
+    if not dir then return nil, 'not supported' end
+    local f = io.tmpfile()
+    for _, name in ipairs(windower.get_dir(dir) or {}) do f:write(name, '\n') end
+    f:seek('set', 0)
+    return f
 end
 
 -- files and folders (lfs: xi.fs.list filters one or the other)
